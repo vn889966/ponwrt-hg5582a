@@ -99,15 +99,13 @@ jobs:
           cp ../repo/files/system.uci package/base-files/files/etc/config/system
           grep -q "ctc_sn_payload" feeds/pon_userspace/airoha-ponctl/files/pon.config && echo pon.config ok
 
-      - name: Inject local fakeqos (init/Makefile from prebuilt files)
+      - name: Inject local fakeqos (prebuilt binaries)
         run: |
           set -e
           cd src
           mkdir -p package/fakeqos/files
-          (cd ../repo/vendor/FakeHTTP && make -s 2>&1 | tail -3)
-          (cd ../repo/vendor/FakeSIP && make -s 2>&1 | tail -3)
-          cp ../repo/vendor/FakeHTTP/fakehttp package/fakeqos/files/
-          cp ../repo/vendor/FakeSIP/fakesip package/fakeqos/files/
+          cp ../repo/prebuilt/fakehttp package/fakeqos/files/
+          cp ../repo/prebuilt/fakesip package/fakeqos/files/
           cp ../repo/files/fakeqos.init package/fakeqos/files/fakeqos.init
           cp ../repo/files/95-fakeqos package/fakeqos/files/95-fakeqos
           cp ../repo/files/Makefile.fakeqos package/fakeqos/Makefile
