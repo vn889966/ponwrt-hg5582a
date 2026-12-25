@@ -1,0 +1,45 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Prebuilt patched airoha-pond (CTC identity fix, 0.3.0-r8),
+# replaces the Rust-built upstream package to avoid building rust/host.
+
+include $(TOPDIR)/rules.mk
+
+PKG_NAME:=airoha-pon-daemons
+PKG_VERSION:=0.3.0
+PKG_RELEASE:=8
+PKG_LICENSE:=GPL-2.0-only
+
+include $(INCLUDE_DIR)/package.mk
+
+define Package/airoha-pond
+  SECTION:=net
+  CATEGORY:=Network
+  SUBMENU:=PON
+  TITLE:=Airoha OMCI and OAM agent (prebuilt CTC-fixed)
+  DEPENDS:=+kmod-airoha-xpon +ip-full
+endef
+
+define Package/airoha-pond/description
+ OMCI and OAM protocol agent for Airoha PON interfaces (prebuilt, CTC fix).
+endef
+
+define Build/Prepare
+	mkdir -p $(PKG_BUILD_DIR)
+endef
+
+define Build/Configure
+endef
+
+define Build/Compile
+endef
+
+define Package/airoha-pond/install
+	$(INSTALL_DIR) $(1)/usr/sbin
+	$(INSTALL_BIN) ./files/airoha-pond $(1)/usr/sbin/airoha-pond
+	$(INSTALL_DIR) $(1)/usr/bin
+	$(LN) /usr/sbin/airoha-pond $(1)/usr/bin/pondctl
+	$(INSTALL_DIR) $(1)/etc/init.d
+	$(INSTALL_BIN) ./files/airoha-pond.init $(1)/etc/init.d/airoha-pond
+endef
+
+$(eval $(call BuildPackage,airoha-pond))

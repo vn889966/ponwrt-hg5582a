@@ -1,0 +1,4 @@
+#!/bin/sh
+# Enable fakeqos service on first boot
+[ -x /etc/init.d/fakeqos ] && /etc/init.d/fakeqos enable
+exit 0

@@ -1,0 +1,49 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Prebuilt airoha-ponctl (0.2.0-r1), avoids rust/host build.
+
+include $(TOPDIR)/rules.mk
+
+PKG_NAME:=airoha-ponctl
+PKG_VERSION:=0.2.0
+PKG_RELEASE:=1
+PKG_LICENSE:=GPL-2.0-only
+
+include $(INCLUDE_DIR)/package.mk
+
+define Package/airoha-ponctl
+  SECTION:=net
+  CATEGORY:=Network
+  SUBMENU:=PON
+  TITLE:=Airoha PON control utility (prebuilt)
+  DEPENDS:=+kmod-airoha-xpon
+endef
+
+define Package/airoha-ponctl/description
+ Configures PON mode, identity, status and data paths.
+endef
+
+define Package/airoha-ponctl/conffiles
+/etc/config/pon
+endef
+
+define Build/Prepare
+	mkdir -p $(PKG_BUILD_DIR)
+endef
+
+define Build/Configure
+endef
+
+define Build/Compile
+endef
+
+define Package/airoha-ponctl/install
+	$(INSTALL_DIR) $(1)/usr/sbin
+	$(INSTALL_BIN) ./files/ponctl $(1)/usr/sbin/ponctl
+	$(INSTALL_DIR) $(1)/etc/config
+	$(INSTALL_CONF) ./files/pon.config $(1)/etc/config/pon
+	chmod 0600 $(1)/etc/config/pon
+	$(INSTALL_DIR) $(1)/etc/init.d
+	$(INSTALL_BIN) ./files/pon.init $(1)/etc/init.d/pon
+endef
+
+$(eval $(call BuildPackage,airoha-ponctl))

@@ -1,0 +1,13 @@
+{
+	"admin/services/atomdns": {
+		"title": "AtomDNS 智能 DNS",
+		"order": 60,
+		"action": {
+			"type": "view",
+			"path": "atomdns/overview"
+		},
+		"depends": {
+			"acl": [ "luci-app-atomdns" ]
+		}
+	}
+}

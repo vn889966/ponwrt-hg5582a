@@ -1,0 +1,54 @@
+# Binaries for programs and plugins
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+
+# Test binary, built with `go test -c`
+*.test
+
+# Output of the go coverage tool, specifically when used with LiteIDE
+*.out
+
+# Dependency directories (remove the comment below to include it)
+vendor/
+
+# release dir
+release/
+
+# ide
+.vscode/
+.idea/
+node_modules/
+webui-log/node_modules/
+webui-log/dist/
+rust/target/
+
+# test utils
+testutils/
+demo/
+/.playwright-mcp/
+/.spec-workflow/
+/atomdns
+
+# macOS metadata
+.DS_Store
+
+# Optional local AI development tools and retired design drafts
+/.trellis/
+/.agents/
+/.codex/
+/.superpowers/
+/docs/superpowers/
+
+# Retired root eBPF build artifact
+/proxy.o
+
+# external UI package build output (webui-log, `npm run build:external`)
+webui-log/dist-external/
+docs/site/.vitepress/dist/
+docs/site/.vitepress/cache/
+
+/webui-log/dist-bl/
+/webui-log/dist-lg/

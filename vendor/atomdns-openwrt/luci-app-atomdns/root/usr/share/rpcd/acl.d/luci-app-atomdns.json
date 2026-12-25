@@ -1,0 +1,28 @@
+{
+	"luci-app-atomdns": {
+		"description": "允许查看 AtomDNS 状态、跳转其 WebUI 以及控制服务",
+		"read": {
+			"ubus": {
+				"service": [ "list" ]
+			},
+			"file": {
+				"/etc/atomdns/config_custom.yaml": [ "read" ],
+				"/etc/atomdns/ui/main/ui-manifest.json": [ "read" ],
+				"/etc/atomdns/webinfo/rust_config_update_state.json": [ "read" ],
+				"/etc/rc.d/S99atomdns": [ "read" ],
+				"/etc/init.d/atomdns": [ "read" ],
+				"/proc/uptime": [ "read" ],
+				"/proc/*/status": [ "read" ],
+				"/proc/*/stat": [ "read" ]
+			}
+		},
+		"write": {
+			"file": {
+				"/usr/bin/atomdns": [ "exec" ],
+				"/usr/bin/atomdns-dnsctl": [ "exec" ],
+				"/usr/bin/atomdns-configctl": [ "exec" ],
+				"/etc/init.d/atomdns": [ "exec" ]
+			}
+		}
+	}
+}

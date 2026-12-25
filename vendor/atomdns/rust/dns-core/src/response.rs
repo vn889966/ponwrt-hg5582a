@@ -1,0 +1,2022 @@
+//! Response validation and TTL observation/aging/replacement.
+//!
+//! Byte-for-byte mirrors of the frozen Go oracle
+//! (`pkg/query_context/rust_bridge/ttl.go`) and the existing `cache-core`
+//! wire walk. The declared question/answer/authority/extra counts are walked
+//! in header order, names and record bounds must be wire-legal, and OPT
+//! records (type 41) are skipped for TTL purposes. Aging subtracts a
+//! whole-second delta with saturating arithmetic (floor 0); replacement sets
+//! every non-OPT record's TTL. All transforms produce a caller-owned copy;
+//! malformed input never produces partial output or mutates its input.
+
+/// Wire defect in a DNS response: shorter than a header, QR clear,
+/// illegal name/compression, truncated question type/class, truncated record
+/// fixed field, or truncated record rdata.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ResponseError {
+    TooShort,
+    NotResponse,
+    BadName,
+    TruncatedQuestion,
+    TruncatedRecord,
+    InvalidRecordData,
+}
+
+/// DNS section containing a declared resource record.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ResponseSection {
+    Answer,
+    Authority,
+    Additional,
+}
+
+/// The observed TTL state of a response.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TtlInfo {
+    /// Smallest TTL over every non-OPT record; 0 when none exists.
+    pub minimal_ttl: u32,
+    /// Number of non-OPT records whose TTL was observed.
+    pub record_count: u32,
+}
+
+/// The response question, expanded from any compression pointers.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ResponseQuestion {
+    pub qname_wire: Vec<u8>,
+    pub qtype: u16,
+    pub qclass: u16,
+}
+
+/// Metadata needed by a native cache admission decision.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ResponseMetadata {
+    pub rcode: u16,
+    pub opcode: u8,
+    pub answer_count: u16,
+    pub question: Option<ResponseQuestion>,
+    pub has_opt: bool,
+    pub truncated: bool,
+}
+
+/// One Answer-section record projected for diagnostics after the complete
+/// response walk has succeeded. The owner name is intentionally omitted: the
+/// query log contract displays the ordered type/TTL/data answer facts.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AnswerRecord {
+    pub rrtype: u16,
+    pub ttl: u32,
+    pub data: String,
+}
+
+/// Compact validated RDATA of one Answer-section record visited during a
+/// single-pass audit wire walk.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AuditRdata<'a> {
+    /// IPv4 address (type 1, 4 octets).
+    A([u8; 4]),
+    /// IPv6 address (type 28, 16 octets).
+    Aaaa([u8; 16]),
+    /// Expanded uncompressed wire name (NS/CNAME/PTR/MX, MX preference stripped).
+    ExpandedName(&'a [u8]),
+    /// Validated TXT RDATA (length-prefixed character strings).
+    Txt(&'a [u8]),
+    /// Raw RDATA of any other legal RR type (marks `raw_rdata` audit status).
+    Raw(&'a [u8]),
+}
+
+/// Outcome of a single-pass audit observation, matching the combined behavior
+/// of [`observe_response_metadata`] and [`observe_answer_records`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AuditWireOutcome {
+    /// Extended RCODE when metadata validation succeeded, else header base RCODE.
+    pub rcode: u16,
+    /// First Answer/structural error matching [`observe_answer_records`].
+    pub answer_error: Option<ResponseError>,
+    /// True iff all answers succeeded and at least one used [`AuditRdata::Raw`].
+    pub has_raw: bool,
+}
+
+/// Single-pass cache admission summary, combining metadata, question match,
+/// wire validation, OPT presence, and minimal non-OPT TTL without heap
+/// allocation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CacheAdmissionInfo {
+    pub rcode: u16,
+    pub answer_count: u16,
+    pub has_opt: bool,
+    pub minimal_ttl: u32,
+    pub record_count: u32,
+}
+
+const DNS_HEADER_LEN: usize = 12;
+const RR_FIXED_LEN: usize = 10;
+const TYPE_OPT: u16 = 41;
+const TYPE_A: u16 = 1;
+const TYPE_CNAME: u16 = 5;
+const TYPE_AAAA: u16 = 28;
+const TYPE_DNAME: u16 = 39;
+const MAX_NAME_OCTETS: usize = 255;
+const MAX_NAME_POINTERS: usize = MAX_NAME_OCTETS.div_ceil(2) - 2;
+/// `read_name` permits non-zero labels up to 255 bytes plus the trailing root 0.
+const EXPANDED_NAME_BUF_LEN: usize = MAX_NAME_OCTETS + 1;
+
+/// Returns ordinary A and AAAA addresses from the Answer section only.
+///
+/// All declared records are still walked, so a truncated Authority or
+/// Additional record rejects the response rather than publishing a partial
+/// observation. A and AAAA records must have their exact wire RDATA lengths
+/// wherever they occur; CNAME and every other record type are deliberately
+/// ignored as address candidates.
+///
+/// # Errors
+///
+/// Returns [`ResponseError`] when the response cannot be fully and safely
+/// observed.
+pub fn observe_answer_addresses(packet: &[u8]) -> Result<Vec<std::net::IpAddr>, ResponseError> {
+    let mut addresses = Vec::new();
+    walk_records(packet, |record| {
+        let expected_length = match record.rrtype {
+            TYPE_A => Some(4),
+            TYPE_AAAA => Some(16),
+            _ => None,
+        };
+        if let Some(expected_length) = expected_length {
+            if record.rdata.len() != expected_length {
+                return Err(ResponseError::InvalidRecordData);
+            }
+            if record.section == ResponseSection::Answer {
+                let address = match record.rrtype {
+                    TYPE_A => std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+                        record.rdata[0],
+                        record.rdata[1],
+                        record.rdata[2],
+                        record.rdata[3],
+                    )),
+                    TYPE_AAAA => {
+                        let mut octets = [0_u8; 16];
+                        octets.copy_from_slice(record.rdata);
+                        std::net::IpAddr::V6(std::net::Ipv6Addr::from(octets))
+                    }
+                    _ => unreachable!("address type was checked above"),
+                };
+                addresses.push(address);
+            }
+        }
+        Ok(())
+    })?;
+    Ok(addresses)
+}
+
+/// Validates a response and returns its raw TTL observation.
+///
+/// Mirrors the Go `ResponseSnapshot.ObserveTTL` and the cache walk's
+/// `validate_response`+TTL scan. Trailing bytes after the last declared record
+/// are tolerated (matching the Go oracle and the live unpack path).
+///
+/// # Errors
+///
+/// Returns [`ResponseError`] on any wire defect.
+pub fn validate_response(packet: &[u8]) -> Result<TtlInfo, ResponseError> {
+    observe_response_ttl(packet)
+}
+
+/// Zero-allocation pre-check for `cname_remover`: returns `Ok(true)` only when
+/// the Answer section contains at least one CNAME and at least one A/AAAA
+/// record, and no DNAME record (type 39).
+pub fn answer_needs_cname_removal(packet: &[u8]) -> Result<bool, ResponseError> {
+    let mut has_cname = false;
+    let mut has_addr = false;
+    let mut has_dname = false;
+    walk_records(packet, |record| {
+        if record.section == ResponseSection::Answer {
+            match record.rrtype {
+                TYPE_A | TYPE_AAAA => has_addr = true,
+                TYPE_CNAME => has_cname = true,
+                TYPE_DNAME => has_dname = true,
+                _ => {}
+            }
+        }
+        Ok(())
+    })?;
+    Ok(has_cname && has_addr && !has_dname)
+}
+
+/// A response split from its OPT record by [`take_opt`].
+#[derive(Debug)]
+pub struct TakenOpt {
+    /// The response without the OPT record.
+    pub response: Vec<u8>,
+    /// The OPT TTL field: extended RCODE, version and flags.
+    pub ttl: u32,
+    /// The OPT RDATA: its options.
+    pub options: Vec<u8>,
+}
+
+/// The response without its OPT record, with that record's TTL field (extended
+/// RCODE, version, flags) and RDATA (options), when there is exactly one OPT,
+/// it sits in the Additional section and its owner is the root. Records after
+/// it are written with expanded names, so no compression pointer can land in
+/// the removed bytes. `Ok(None)` for any other shape.
+///
+/// # Errors
+///
+/// Returns [`ResponseError`] on a wire defect.
+pub fn take_opt(packet: &[u8]) -> Result<Option<TakenOpt>, ResponseError> {
+    let mut opt = None;
+    let mut opts = 0;
+    let mut after = Vec::new();
+    walk_records(packet, |record| {
+        if record.rrtype == TYPE_OPT {
+            opts += 1;
+            opt = Some((
+                record.section,
+                record.start,
+                record.ttl,
+                record.ttl_offset,
+                record.rdata,
+            ));
+        } else if opt.is_some() {
+            after.push(record);
+        }
+        Ok(())
+    })?;
+    let Some((section, start, ttl, ttl_offset, rdata)) = opt else {
+        return Ok(None);
+    };
+    if opts != 1
+        || section != ResponseSection::Additional
+        || ttl_offset != start + 5
+        || packet[start] != 0
+    {
+        return Ok(None);
+    }
+    let mut out = Vec::with_capacity(packet.len());
+    out.extend_from_slice(&packet[..start]);
+    for record in &after {
+        push_record(packet, record, None, &mut out)?;
+    }
+    let arcount = u16::from_be_bytes([out[10], out[11]]) - 1;
+    out[10..12].copy_from_slice(&arcount.to_be_bytes());
+    if validate_response(&out).is_err() {
+        return Ok(None);
+    }
+    Ok(Some(TakenOpt {
+        response: out,
+        ttl,
+        options: rdata.to_vec(),
+    }))
+}
+
+/// [`take_opt`] for an OPT of EDNS version 0 without extended RCODE bits:
+/// the response without it.
+///
+/// # Errors
+///
+/// Returns [`ResponseError`] on a wire defect.
+pub fn strip_opt(packet: &[u8]) -> Result<Option<Vec<u8>>, ResponseError> {
+    Ok(take_opt(packet)?.and_then(|taken| (taken.ttl >> 16 == 0).then_some(taken.response)))
+}
+
+/// RR types whose RDATA may hold compressed names (RFC 3597 §4): they are
+/// written expanded when a message is rebuilt.
+fn compressed_rdata_names(rrtype: u16) -> Option<(usize, usize)> {
+    // (fixed bytes before the first name, number of names)
+    match rrtype {
+        2 | 5 | 12 => Some((0, 1)),
+        6 => Some((0, 2)),
+        15 => Some((2, 1)),
+        _ => None,
+    }
+}
+
+fn push_expanded_name(
+    packet: &[u8],
+    offset: usize,
+    out: &mut Vec<u8>,
+) -> Result<usize, ResponseError> {
+    let mut buf = [0_u8; EXPANDED_NAME_BUF_LEN];
+    let (end, len) = read_name_into_buf(packet, offset, &mut buf)?;
+    out.extend_from_slice(&buf[..len]);
+    Ok(end)
+}
+
+/// Appends one record with an expanded owner (or `owner` when given) and
+/// RDATA whose names are expanded, so it no longer depends on offsets in
+/// `packet`.
+fn push_record(
+    packet: &[u8],
+    record: &RecordMetadata<'_>,
+    owner: Option<&[u8]>,
+    out: &mut Vec<u8>,
+) -> Result<(), ResponseError> {
+    match owner {
+        Some(owner) => out.extend_from_slice(owner),
+        None => {
+            push_expanded_name(packet, record.start, out)?;
+        }
+    }
+    // type, class, TTL
+    out.extend_from_slice(&packet[record.ttl_offset - 4..record.ttl_offset + 4]);
+    let Some((fixed, names)) = compressed_rdata_names(record.rrtype) else {
+        out.extend_from_slice(&packet[record.ttl_offset + 4..record.rdata_offset]);
+        out.extend_from_slice(record.rdata);
+        return Ok(());
+    };
+    let length_at = out.len();
+    out.extend_from_slice(&[0, 0]);
+    let rdata_end = record.rdata_offset + record.rdata.len();
+    let mut position = record.rdata_offset + fixed;
+    if position > rdata_end {
+        return Err(ResponseError::InvalidRecordData);
+    }
+    out.extend_from_slice(&packet[record.rdata_offset..position]);
+    for _ in 0..names {
+        position = push_expanded_name(packet, position, out)?;
+        if position > rdata_end {
+            return Err(ResponseError::InvalidRecordData);
+        }
+    }
+    out.extend_from_slice(&packet[position..rdata_end]);
+    let length =
+        u16::try_from(out.len() - length_at - 2).map_err(|_| ResponseError::InvalidRecordData)?;
+    out[length_at..length_at + 2].copy_from_slice(&length.to_be_bytes());
+    Ok(())
+}
+
+/// `cname_remover`: when the Answer section holds a CNAME and an A/AAAA record
+/// and no DNAME, the response without its CNAME records and with every other
+/// answer owned by `qname_wire` (the query name). Other sections are kept;
+/// names are written expanded except answer owners, which point at the
+/// question when it spells the same name. `Ok(None)` when nothing changes.
+///
+/// # Errors
+///
+/// Returns [`ResponseError`] on a wire defect.
+pub fn remove_cnames(packet: &[u8], qname_wire: &[u8]) -> Result<Option<Vec<u8>>, ResponseError> {
+    if !answer_needs_cname_removal(packet)? {
+        return Ok(None);
+    }
+    let qdcount = u16::from_be_bytes([packet[4], packet[5]]);
+    let mut out = Vec::with_capacity(packet.len());
+    out.extend_from_slice(&packet[..DNS_HEADER_LEN]);
+    // Questions are written expanded; the first one starts at offset 12, so an
+    // answer owner can point at it when it spells the query name.
+    let mut owner = qname_wire.to_vec();
+    let mut position = DNS_HEADER_LEN;
+    for index in 0..qdcount {
+        let name_at = out.len();
+        position = push_expanded_name(packet, position, &mut out)?;
+        if index == 0 && out[name_at..].eq_ignore_ascii_case(qname_wire) {
+            owner = vec![0xc0, 0x0c];
+        }
+        let fixed = packet
+            .get(position..position + 4)
+            .ok_or(ResponseError::TruncatedQuestion)?;
+        out.extend_from_slice(fixed);
+        position += 4;
+    }
+    let mut answers = 0_u16;
+    let mut failure = None;
+    walk_records(packet, |record| {
+        if failure.is_some() {
+            return Ok(());
+        }
+        let result = if record.section == ResponseSection::Answer {
+            if record.rrtype == TYPE_CNAME {
+                return Ok(());
+            }
+            answers += 1;
+            push_record(packet, &record, Some(&owner), &mut out)
+        } else {
+            push_record(packet, &record, None, &mut out)
+        };
+        if let Err(error) = result {
+            failure = Some(error);
+        }
+        Ok(())
+    })?;
+    if let Some(error) = failure {
+        return Err(error);
+    }
+    out[6..8].copy_from_slice(&answers.to_be_bytes());
+    Ok(Some(out))
+}
+
+/// Single-pass zero-allocation wire qualification and priority computation,
+/// matching `inspect_response_header` + `observe_response_metadata` +
+/// `observe_answer_addresses` + `validate_response` + `response_priority`.
+///
+/// Returns `Ok(Some(priority))` when the response is valid and answers the
+/// expected question, `Ok(None)` when header/opcode/question do not match, and
+/// `Err` on any wire defect.
+pub fn qualify_response_summary(
+    packet: &[u8],
+    expected_qname_wire: &[u8],
+    expected_qtype: u16,
+    expected_qclass: u16,
+) -> Result<Option<u8>, ResponseError> {
+    if packet.len() < DNS_HEADER_LEN {
+        return Err(ResponseError::TooShort);
+    }
+    if packet[2] & 0x80 == 0 {
+        return Err(ResponseError::NotResponse);
+    }
+    let opcode = (packet[2] >> 3) & 0x0f;
+    if opcode != 0 {
+        return Ok(None);
+    }
+    let qdcount = usize::from(u16::from_be_bytes([packet[4], packet[5]]));
+    if qdcount != 1 {
+        return Ok(None);
+    }
+    let mut name_buf = [0_u8; EXPANDED_NAME_BUF_LEN];
+    let (end, name_len) = read_name_into_buf(packet, DNS_HEADER_LEN, &mut name_buf)?;
+    let fields_end = end.checked_add(4).ok_or(ResponseError::TooShort)?;
+    let fields = packet
+        .get(end..fields_end)
+        .ok_or(ResponseError::TruncatedQuestion)?;
+    let qtype = u16::from_be_bytes([fields[0], fields[1]]);
+    let qclass = u16::from_be_bytes([fields[2], fields[3]]);
+    if !name_buf[..name_len].eq_ignore_ascii_case(expected_qname_wire)
+        || qtype != expected_qtype
+        || qclass != expected_qclass
+    {
+        return Ok(None);
+    }
+
+    let mut extended_rcode = 0_u16;
+    let mut has_answer_addr = false;
+    walk_records(packet, |record| {
+        match record.rrtype {
+            TYPE_OPT => {
+                extended_rcode = u16::from((record.ttl >> 24) as u8);
+            }
+            TYPE_A => {
+                if record.rdata.len() != 4 {
+                    return Err(ResponseError::InvalidRecordData);
+                }
+                if record.section == ResponseSection::Answer {
+                    has_answer_addr = true;
+                }
+            }
+            TYPE_AAAA => {
+                if record.rdata.len() != 16 {
+                    return Err(ResponseError::InvalidRecordData);
+                }
+                if record.section == ResponseSection::Answer {
+                    has_answer_addr = true;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    })?;
+
+    let answer_count = u16::from_be_bytes([packet[6], packet[7]]);
+    let rcode = u16::from(packet[3] & 0x0f) | (extended_rcode << 4);
+    let priority = if answer_count > 0 && has_answer_addr {
+        0
+    } else if rcode == 0 || rcode == 3 {
+        1
+    } else {
+        2
+    };
+    Ok(Some(priority))
+}
+
+/// Single-pass zero-allocation cache admission check, combining
+/// `observe_response_metadata`, `eligible_response`, `validate_response`, and
+/// `observe_response_ttl` into one wire walk.
+///
+/// Returns `Ok(Some(info))` when eligible, `Ok(None)` when ineligible (non-zero
+/// opcode, truncated, mismatched question, or wire defect).
+pub fn observe_cache_admission(
+    packet: &[u8],
+    expected_qname_wire: &[u8],
+    expected_qtype: u16,
+    expected_qclass: u16,
+) -> Option<CacheAdmissionInfo> {
+    if packet.len() < DNS_HEADER_LEN || packet[2] & 0x80 == 0 {
+        return None;
+    }
+    let opcode = (packet[2] >> 3) & 0x0f;
+    let truncated = packet[2] & 0x02 != 0;
+    if opcode != 0 || truncated {
+        return None;
+    }
+    let qdcount = usize::from(u16::from_be_bytes([packet[4], packet[5]]));
+    if qdcount != 1 {
+        return None;
+    }
+    let mut name_buf = [0_u8; EXPANDED_NAME_BUF_LEN];
+    let (end, name_len) = read_name_into_buf(packet, DNS_HEADER_LEN, &mut name_buf).ok()?;
+    let fields_end = end.checked_add(4)?;
+    let fields = packet.get(end..fields_end)?;
+    let qtype = u16::from_be_bytes([fields[0], fields[1]]);
+    let qclass = u16::from_be_bytes([fields[2], fields[3]]);
+    // Match `ResponseQuestion ==` exact wire equality semantics.
+    if &name_buf[..name_len] != expected_qname_wire
+        || qtype != expected_qtype
+        || qclass != expected_qclass
+    {
+        return None;
+    }
+
+    let mut has_opt = false;
+    let mut extended_rcode = 0_u16;
+    let mut minimal_ttl = u32::MAX;
+    let mut record_count = 0_u32;
+    walk_records(packet, |record| {
+        if record.rrtype == TYPE_OPT {
+            has_opt = true;
+            extended_rcode = u16::from((record.ttl >> 24) as u8);
+        } else {
+            if record.ttl < minimal_ttl {
+                minimal_ttl = record.ttl;
+            }
+            record_count = record_count.saturating_add(1);
+        }
+        Ok(())
+    })
+    .ok()?;
+
+    if record_count == 0 {
+        minimal_ttl = 0;
+    }
+    Some(CacheAdmissionInfo {
+        rcode: u16::from(packet[3] & 0x0f) | (extended_rcode << 4),
+        answer_count: u16::from_be_bytes([packet[6], packet[7]]),
+        has_opt,
+        minimal_ttl,
+        record_count,
+    })
+}
+
+/// Observes the response header, question and declared record types in one
+/// bounded wire walk. The helper intentionally does not impose the native
+/// cache's policy; callers decide whether the metadata is eligible.
+pub fn observe_response_metadata(packet: &[u8]) -> Result<ResponseMetadata, ResponseError> {
+    if packet.len() < DNS_HEADER_LEN {
+        return Err(ResponseError::TooShort);
+    }
+    if packet[2] & 0x80 == 0 {
+        return Err(ResponseError::NotResponse);
+    }
+
+    let qdcount = usize::from(u16::from_be_bytes([packet[4], packet[5]]));
+    let question = if qdcount == 1 {
+        let (end, qname_wire) = read_name(packet, DNS_HEADER_LEN)?;
+        let fields_end = end.checked_add(4).ok_or(ResponseError::TooShort)?;
+        let fields = packet
+            .get(end..fields_end)
+            .ok_or(ResponseError::TruncatedQuestion)?;
+        Some(ResponseQuestion {
+            qname_wire,
+            qtype: u16::from_be_bytes([fields[0], fields[1]]),
+            qclass: u16::from_be_bytes([fields[2], fields[3]]),
+        })
+    } else {
+        None
+    };
+
+    let mut has_opt = false;
+    let mut extended_rcode = 0_u16;
+    walk_records(packet, |record| {
+        if record.rrtype == TYPE_OPT {
+            has_opt = true;
+            extended_rcode = u16::from((record.ttl >> 24) as u8);
+        }
+        Ok(())
+    })?;
+
+    Ok(ResponseMetadata {
+        rcode: (u16::from(packet[3] & 0x0f)) | (extended_rcode << 4),
+        opcode: (packet[2] >> 3) & 0x0f,
+        answer_count: u16::from_be_bytes([packet[6], packet[7]]),
+        question,
+        has_opt,
+        truncated: packet[2] & 0x02 != 0,
+    })
+}
+
+/// Observes the effective response RCODE (including any EDNS OPT extended
+/// RCODE) in a single zero-allocation pass, matching
+/// `observe_response_metadata(packet).map(|m| m.rcode).unwrap_or(base_rcode)`
+/// on every legal and malformed packet.
+#[must_use]
+pub fn observe_response_rcode(packet: &[u8]) -> u16 {
+    let base_rcode = u16::from(packet.get(3).copied().unwrap_or_default() & 0x0f);
+    if packet.len() < DNS_HEADER_LEN || packet[2] & 0x80 == 0 {
+        return base_rcode;
+    }
+    let qdcount = usize::from(u16::from_be_bytes([packet[4], packet[5]]));
+    let ancount = usize::from(u16::from_be_bytes([packet[6], packet[7]]));
+    let nscount = usize::from(u16::from_be_bytes([packet[8], packet[9]]));
+    let arcount = usize::from(u16::from_be_bytes([packet[10], packet[11]]));
+    if ancount + nscount + arcount == 0 {
+        return base_rcode;
+    }
+
+    let mut extended_rcode = 0_u16;
+    if walk_records(packet, |record| {
+        if record.rrtype == TYPE_OPT {
+            extended_rcode = u16::from((record.ttl >> 24) as u8);
+        }
+        Ok(())
+    })
+    .is_err()
+    {
+        return base_rcode;
+    }
+    if extended_rcode == 0 {
+        return base_rcode;
+    }
+    if qdcount == 1 && !validate_single_question_metadata(packet) {
+        return base_rcode;
+    }
+    base_rcode | (extended_rcode << 4)
+}
+
+/// Single-pass audit walk extracting the effective RCODE and visiting every
+/// Answer-section record in wire order without formatting strings.
+///
+/// If an Answer record has invalid RDATA, `on_answer` stops receiving further
+/// answers while the remaining sections are still structurally validated so
+/// `rcode` and `answer_error` match calling `observe_response_metadata` and
+/// `observe_answer_records` separately on every malformed input.
+pub fn observe_wire_for_audit(
+    packet: &[u8],
+    mut on_answer: impl FnMut(u16, u32, AuditRdata<'_>),
+) -> AuditWireOutcome {
+    let base_rcode = u16::from(packet.get(3).copied().unwrap_or_default() & 0x0f);
+    if packet.len() < DNS_HEADER_LEN {
+        return AuditWireOutcome {
+            rcode: base_rcode,
+            answer_error: Some(ResponseError::TooShort),
+            has_raw: false,
+        };
+    }
+    if packet[2] & 0x80 == 0 {
+        return AuditWireOutcome {
+            rcode: base_rcode,
+            answer_error: Some(ResponseError::NotResponse),
+            has_raw: false,
+        };
+    }
+
+    let qdcount = usize::from(u16::from_be_bytes([packet[4], packet[5]]));
+    let ancount = usize::from(u16::from_be_bytes([packet[6], packet[7]]));
+    let nscount = usize::from(u16::from_be_bytes([packet[8], packet[9]]));
+    let arcount = usize::from(u16::from_be_bytes([packet[10], packet[11]]));
+
+    let mut position = DNS_HEADER_LEN;
+    for _ in 0..qdcount {
+        let Some(next) = skip_name(packet, position) else {
+            return AuditWireOutcome {
+                rcode: base_rcode,
+                answer_error: Some(ResponseError::BadName),
+                has_raw: false,
+            };
+        };
+        let Some(after) = next.checked_add(4) else {
+            return AuditWireOutcome {
+                rcode: base_rcode,
+                answer_error: Some(ResponseError::TooShort),
+                has_raw: false,
+            };
+        };
+        if after > packet.len() {
+            return AuditWireOutcome {
+                rcode: base_rcode,
+                answer_error: Some(ResponseError::TooShort),
+                has_raw: false,
+            };
+        }
+        position = after;
+    }
+
+    let mut extended_rcode = 0_u16;
+    let mut first_answer_err: Option<ResponseError> = None;
+    let mut has_raw = false;
+    let mut name_buf = [0_u8; EXPANDED_NAME_BUF_LEN];
+
+    let sections = [
+        (ResponseSection::Answer, ancount),
+        (ResponseSection::Authority, nscount),
+        (ResponseSection::Additional, arcount),
+    ];
+    for (section, count) in sections {
+        for _ in 0..count {
+            let Some(next) = skip_name(packet, position) else {
+                return AuditWireOutcome {
+                    rcode: base_rcode,
+                    answer_error: Some(first_answer_err.unwrap_or(ResponseError::BadName)),
+                    has_raw: false,
+                };
+            };
+            position = next;
+            let Some(fixed_end) = position.checked_add(RR_FIXED_LEN) else {
+                return AuditWireOutcome {
+                    rcode: base_rcode,
+                    answer_error: Some(first_answer_err.unwrap_or(ResponseError::TruncatedRecord)),
+                    has_raw: false,
+                };
+            };
+            if fixed_end > packet.len() {
+                return AuditWireOutcome {
+                    rcode: base_rcode,
+                    answer_error: Some(first_answer_err.unwrap_or(ResponseError::TruncatedRecord)),
+                    has_raw: false,
+                };
+            }
+            let rrtype = u16::from_be_bytes([packet[position], packet[position + 1]]);
+            let ttl = read_u32(packet, position + 4);
+            let data_len = usize::from(u16::from_be_bytes([
+                packet[position + 8],
+                packet[position + 9],
+            ]));
+            let Some(rdata_end) = fixed_end.checked_add(data_len) else {
+                return AuditWireOutcome {
+                    rcode: base_rcode,
+                    answer_error: Some(first_answer_err.unwrap_or(ResponseError::TruncatedRecord)),
+                    has_raw: false,
+                };
+            };
+            let Some(rdata) = packet.get(fixed_end..rdata_end) else {
+                return AuditWireOutcome {
+                    rcode: base_rcode,
+                    answer_error: Some(first_answer_err.unwrap_or(ResponseError::TruncatedRecord)),
+                    has_raw: false,
+                };
+            };
+            if rrtype == TYPE_OPT {
+                extended_rcode = u16::from((ttl >> 24) as u8);
+            }
+            if section == ResponseSection::Answer && first_answer_err.is_none() {
+                match rrtype {
+                    TYPE_A => match <[u8; 4]>::try_from(rdata) {
+                        Ok(octets) => on_answer(rrtype, ttl, AuditRdata::A(octets)),
+                        Err(_) => first_answer_err = Some(ResponseError::InvalidRecordData),
+                    },
+                    TYPE_AAAA => match <[u8; 16]>::try_from(rdata) {
+                        Ok(octets) => on_answer(rrtype, ttl, AuditRdata::Aaaa(octets)),
+                        Err(_) => first_answer_err = Some(ResponseError::InvalidRecordData),
+                    },
+                    2 | 5 | 12 | 15 => {
+                        let prefix = if rrtype == 15 { 2 } else { 0 };
+                        match expand_name_rdata(
+                            packet,
+                            fixed_end,
+                            rdata.len(),
+                            prefix,
+                            &mut name_buf,
+                        ) {
+                            Ok(name_len) => on_answer(
+                                rrtype,
+                                ttl,
+                                AuditRdata::ExpandedName(&name_buf[..name_len]),
+                            ),
+                            Err(err) => first_answer_err = Some(err),
+                        }
+                    }
+                    16 => {
+                        if validate_txt_rdata(rdata).is_ok() {
+                            on_answer(rrtype, ttl, AuditRdata::Txt(rdata));
+                        } else {
+                            first_answer_err = Some(ResponseError::InvalidRecordData);
+                        }
+                    }
+                    _ => {
+                        has_raw = true;
+                        on_answer(rrtype, ttl, AuditRdata::Raw(rdata));
+                    }
+                }
+            }
+            position = rdata_end;
+        }
+    }
+
+    let rcode =
+        if extended_rcode != 0 && (qdcount != 1 || validate_single_question_metadata(packet)) {
+            base_rcode | (extended_rcode << 4)
+        } else {
+            base_rcode
+        };
+    AuditWireOutcome {
+        rcode,
+        answer_error: first_answer_err,
+        has_raw: first_answer_err.is_none() && has_raw,
+    }
+}
+
+/// Projects every Answer-section record in wire order.
+///
+/// The walk validates the question and all declared sections before returning
+/// any records. Supported name-bearing RDATA is expanded with the same
+/// compression guards as the response validator; other legal RR types remain
+/// visible as exact raw RDATA instead of disappearing from diagnostics.
+pub fn observe_answer_records(packet: &[u8]) -> Result<Vec<AnswerRecord>, ResponseError> {
+    let mut answers = Vec::new();
+    walk_records(packet, |record| {
+        if record.section != ResponseSection::Answer {
+            return Ok(());
+        }
+        answers.push(AnswerRecord {
+            rrtype: record.rrtype,
+            ttl: record.ttl,
+            data: project_rdata(packet, &record)?,
+        });
+        Ok(())
+    })?;
+    Ok(answers)
+}
+
+fn project_rdata(packet: &[u8], record: &RecordMetadata<'_>) -> Result<String, ResponseError> {
+    match record.rrtype {
+        TYPE_A => {
+            let octets: [u8; 4] = record
+                .rdata
+                .try_into()
+                .map_err(|_| ResponseError::InvalidRecordData)?;
+            Ok(std::net::Ipv4Addr::from(octets).to_string())
+        }
+        TYPE_AAAA => {
+            let octets: [u8; 16] = record
+                .rdata
+                .try_into()
+                .map_err(|_| ResponseError::InvalidRecordData)?;
+            Ok(std::net::Ipv6Addr::from(octets).to_string())
+        }
+        2 | 5 | 12 => project_name_rdata(packet, record, 0),
+        15 => project_name_rdata(packet, record, 2),
+        16 => {
+            let mut out = String::new();
+            format_txt_rdata_into(record.rdata, &mut out)?;
+            Ok(out)
+        }
+        _ => {
+            let mut out = String::new();
+            format_raw_rdata_into(record.rdata, &mut out);
+            Ok(out)
+        }
+    }
+}
+
+fn project_name_rdata(
+    packet: &[u8],
+    record: &RecordMetadata<'_>,
+    prefix: usize,
+) -> Result<String, ResponseError> {
+    let mut buf = [0_u8; EXPANDED_NAME_BUF_LEN];
+    let name_len = expand_name_rdata(
+        packet,
+        record.rdata_offset,
+        record.rdata.len(),
+        prefix,
+        &mut buf,
+    )?;
+    let mut out = String::new();
+    render_wire_name_into(&buf[..name_len], &mut out);
+    Ok(out)
+}
+
+fn expand_name_rdata(
+    packet: &[u8],
+    rdata_offset: usize,
+    rdata_len: usize,
+    prefix: usize,
+    out: &mut [u8; EXPANDED_NAME_BUF_LEN],
+) -> Result<usize, ResponseError> {
+    let start = rdata_offset
+        .checked_add(prefix)
+        .ok_or(ResponseError::InvalidRecordData)?;
+    let end = start
+        .checked_add(rdata_len.saturating_sub(prefix))
+        .ok_or(ResponseError::InvalidRecordData)?;
+    if prefix > rdata_len {
+        return Err(ResponseError::InvalidRecordData);
+    }
+    let (name_end, name_len) = read_name_into_buf(packet, start, out)?;
+    if name_end != end {
+        return Err(ResponseError::InvalidRecordData);
+    }
+    Ok(name_len)
+}
+
+fn validate_txt_rdata(rdata: &[u8]) -> Result<(), ResponseError> {
+    let mut offset = 0;
+    while offset < rdata.len() {
+        let length = usize::from(rdata[offset]);
+        offset = offset
+            .checked_add(1)
+            .and_then(|value| value.checked_add(length))
+            .ok_or(ResponseError::InvalidRecordData)?;
+        if offset > rdata.len() {
+            return Err(ResponseError::InvalidRecordData);
+        }
+    }
+    Ok(())
+}
+
+/// Renders an expanded uncompressed DNS wire name into `out`, preserving ASCII
+/// case and escaping dots, backslashes, and non-printable bytes as `\NNN`.
+pub fn render_wire_name_into(wire: &[u8], out: &mut String) {
+    use std::fmt::Write;
+    let start = out.len();
+    let mut position = 0;
+    let mut any = false;
+    while let Some(&length) = wire.get(position) {
+        position += 1;
+        if length == 0 {
+            break;
+        }
+        let length = usize::from(length);
+        let Some(label) = wire.get(position..position + length) else {
+            out.truncate(start);
+            out.push('.');
+            return;
+        };
+        if any {
+            out.push('.');
+        }
+        any = true;
+        for &byte in label {
+            match byte {
+                b'!'..=b'~' if byte != b'.' && byte != b'\\' => out.push(byte as char),
+                b'.' => out.push_str("\\."),
+                b'\\' => out.push_str("\\\\"),
+                _ => {
+                    let _ = write!(out, "\\{byte:03}");
+                }
+            }
+        }
+        position += length;
+    }
+    out.push('.');
+}
+
+/// Formats TXT RDATA character strings separated by single spaces into `out`.
+///
+/// # Errors
+///
+/// Returns [`ResponseError::InvalidRecordData`] if any length-prefixed string
+/// overflows `rdata`.
+pub fn format_txt_rdata_into(rdata: &[u8], out: &mut String) -> Result<(), ResponseError> {
+    let mut offset = 0;
+    let mut first = true;
+    while offset < rdata.len() {
+        let length = usize::from(rdata[offset]);
+        offset = offset
+            .checked_add(1)
+            .and_then(|value| value.checked_add(length))
+            .ok_or(ResponseError::InvalidRecordData)?;
+        let start = offset - length;
+        let chunk = rdata
+            .get(start..offset)
+            .ok_or(ResponseError::InvalidRecordData)?;
+        if !first {
+            out.push(' ');
+        }
+        first = false;
+        for utf8_chunk in chunk.utf8_chunks() {
+            out.push_str(utf8_chunk.valid());
+            if !utf8_chunk.invalid().is_empty() {
+                out.push(char::REPLACEMENT_CHARACTER);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Formats unknown/raw RDATA in RFC 3597 `\# <len> <hex>` presentation into `out`.
+pub fn format_raw_rdata_into(rdata: &[u8], out: &mut String) {
+    use std::fmt::Write;
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let _ = write!(out, "\\# {} ", rdata.len());
+    out.reserve(rdata.len().saturating_mul(2));
+    for &byte in rdata {
+        out.push(HEX[usize::from(byte >> 4)] as char);
+        out.push(HEX[usize::from(byte & 0x0f)] as char);
+    }
+}
+
+/// Reports the minimal non-OPT TTL and count, mirroring the Go oracle.
+///
+/// # Errors
+///
+/// Returns [`ResponseError`] on any wire defect.
+pub fn observe_response_ttl(packet: &[u8]) -> Result<TtlInfo, ResponseError> {
+    // A single bounded walk collects both the non-OPT record count and the
+    // minimal TTL; the walk's Result is propagated, so this production path
+    // contains no unwrap/expect and cannot panic on malformed input.
+    let mut count: u32 = 0;
+    let mut min = u32::MAX;
+    walk_records(packet, |record| {
+        let ttl = record.ttl;
+        if record.rrtype == TYPE_OPT {
+            return Ok(());
+        }
+        if ttl < min {
+            min = ttl;
+        }
+        count += 1;
+        Ok(())
+    })?;
+    if count == 0 {
+        return Ok(TtlInfo {
+            minimal_ttl: 0,
+            record_count: 0,
+        });
+    }
+    Ok(TtlInfo {
+        minimal_ttl: min,
+        record_count: count,
+    })
+}
+
+/// Returns a caller-owned copy with every non-OPT TTL reduced by `elapsed`
+/// using saturating arithmetic (floor 0, not the decoded-path clamp of 1).
+/// OPT records are left byte-identical.
+///
+/// # Errors
+///
+/// Returns [`ResponseError`] on any wire defect; the input is never modified.
+pub fn age_response_ttls(packet: &[u8], elapsed: u32) -> Result<Vec<u8>, ResponseError> {
+    patch_ttls(packet, |ttl| ttl.saturating_sub(elapsed))
+}
+
+/// Returns a caller-owned copy with every non-OPT TTL set to `ttl`
+/// (0 is legal). OPT records are left byte-identical.
+///
+/// # Errors
+///
+/// Returns [`ResponseError`] on any wire defect; the input is never modified.
+pub fn replace_response_ttls(packet: &[u8], ttl: u32) -> Result<Vec<u8>, ResponseError> {
+    patch_ttls(packet, |_| ttl)
+}
+
+/// Applies lower then upper bounds to every non-OPT TTL. Zero is unbounded.
+/// Inverted bounds deliberately apply the upper bound last.
+///
+/// # Errors
+/// Returns an error on malformed wire, without mutating the input.
+pub fn clamp_response_ttls(packet: &[u8], min: u32, max: u32) -> Result<Vec<u8>, ResponseError> {
+    patch_ttls(packet, |ttl| {
+        let ttl = if min > 0 { ttl.max(min) } else { ttl };
+        if max > 0 { ttl.min(max) } else { ttl }
+    })
+}
+
+fn patch_ttls(packet: &[u8], transform: impl Fn(u32) -> u32) -> Result<Vec<u8>, ResponseError> {
+    let mut patched = packet.to_vec();
+    walk_records(packet, |record| {
+        if record.rrtype == TYPE_OPT {
+            return Ok(());
+        }
+        let offset = record.ttl_offset;
+        let ttl = record.ttl;
+        patched[offset..offset + 4].copy_from_slice(&transform(ttl).to_be_bytes());
+        Ok(())
+    })?;
+    Ok(patched)
+}
+
+/// Visits the TTL offset of every non-OPT record; returns the count visited.
+struct RecordMetadata<'a> {
+    section: ResponseSection,
+    /// Offset of the owner name.
+    start: usize,
+    rrtype: u16,
+    ttl: u32,
+    ttl_offset: usize,
+    rdata_offset: usize,
+    rdata: &'a [u8],
+}
+
+fn walk_records<'a>(
+    packet: &'a [u8],
+    mut visitor: impl FnMut(RecordMetadata<'a>) -> Result<(), ResponseError>,
+) -> Result<usize, ResponseError> {
+    if packet.len() < DNS_HEADER_LEN {
+        return Err(ResponseError::TooShort);
+    }
+    if packet[2] & 0x80 == 0 {
+        return Err(ResponseError::NotResponse);
+    }
+
+    let qdcount = usize::from(u16::from_be_bytes([packet[4], packet[5]]));
+    let ancount = usize::from(u16::from_be_bytes([packet[6], packet[7]]));
+    let nscount = usize::from(u16::from_be_bytes([packet[8], packet[9]]));
+    let arcount = usize::from(u16::from_be_bytes([packet[10], packet[11]]));
+
+    let mut position = DNS_HEADER_LEN;
+    for _ in 0..qdcount {
+        position = skip_name(packet, position).ok_or(ResponseError::BadName)?;
+        position = position.checked_add(4).ok_or(ResponseError::TooShort)?;
+        if position > packet.len() {
+            return Err(ResponseError::TooShort);
+        }
+    }
+
+    let mut visits = 0;
+    let sections = [
+        (ResponseSection::Answer, ancount),
+        (ResponseSection::Authority, nscount),
+        (ResponseSection::Additional, arcount),
+    ];
+    for (section, count) in sections {
+        for _ in 0..count {
+            let start = position;
+            position = skip_name(packet, position).ok_or(ResponseError::BadName)?;
+            let fixed_end = position
+                .checked_add(RR_FIXED_LEN)
+                .ok_or(ResponseError::TruncatedRecord)?;
+            if fixed_end > packet.len() {
+                return Err(ResponseError::TruncatedRecord);
+            }
+            let rrtype = u16::from_be_bytes([packet[position], packet[position + 1]]);
+            let ttl = read_u32(packet, position + 4);
+            let data_len = usize::from(u16::from_be_bytes([
+                packet[position + 8],
+                packet[position + 9],
+            ]));
+            let rdata_end = fixed_end
+                .checked_add(data_len)
+                .ok_or(ResponseError::TruncatedRecord)?;
+            let rdata = packet
+                .get(fixed_end..rdata_end)
+                .ok_or(ResponseError::TruncatedRecord)?;
+            visitor(RecordMetadata {
+                section,
+                start,
+                rrtype,
+                ttl,
+                ttl_offset: position + 4,
+                rdata_offset: fixed_end,
+                rdata,
+            })?;
+            if rrtype != TYPE_OPT {
+                visits += 1;
+            }
+            position = rdata_end;
+            if position > packet.len() {
+                return Err(ResponseError::TruncatedRecord);
+            }
+        }
+    }
+    Ok(visits)
+}
+
+/// Validates the single question name and QTYPE/QCLASS fields with the same
+/// pointer and length limits as [`read_name`], without allocating.
+fn validate_single_question_metadata(packet: &[u8]) -> bool {
+    let mut buf = [0_u8; EXPANDED_NAME_BUF_LEN];
+    let Ok((end, _)) = read_name_into_buf(packet, DNS_HEADER_LEN, &mut buf) else {
+        return false;
+    };
+    end.checked_add(4)
+        .is_some_and(|fields_end| fields_end <= packet.len())
+}
+
+/// Reads and expands one DNS name into a fixed stack buffer while preserving
+/// ASCII case. Returns `(wire_end, expanded_len)`.
+fn read_name_into_buf(
+    packet: &[u8],
+    offset: usize,
+    out: &mut [u8; EXPANDED_NAME_BUF_LEN],
+) -> Result<(usize, usize), ResponseError> {
+    let mut name_len = 0;
+    let mut position = offset;
+    let mut written_end = None;
+    let mut pointers = 0;
+    loop {
+        let label = *packet.get(position).ok_or(ResponseError::BadName)?;
+        match label & 0xc0 {
+            0 => {
+                if label == 0 {
+                    out[name_len] = 0;
+                    name_len += 1;
+                    let end = written_end
+                        .unwrap_or(position.checked_add(1).ok_or(ResponseError::BadName)?);
+                    return Ok((end, name_len));
+                }
+                let length = usize::from(label);
+                let start = position.checked_add(1).ok_or(ResponseError::BadName)?;
+                let end = start.checked_add(length).ok_or(ResponseError::BadName)?;
+                let bytes = packet.get(start..end).ok_or(ResponseError::BadName)?;
+                if name_len + length + 1 > MAX_NAME_OCTETS {
+                    return Err(ResponseError::BadName);
+                }
+                out[name_len] = label;
+                out[name_len + 1..name_len + 1 + length].copy_from_slice(bytes);
+                name_len += 1 + length;
+                position = end;
+            }
+            0xc0 => {
+                if pointers == MAX_NAME_POINTERS {
+                    return Err(ResponseError::BadName);
+                }
+                let second = *packet.get(position + 1).ok_or(ResponseError::BadName)?;
+                let target = usize::from(label & 0x3f) << 8 | usize::from(second);
+                if target >= packet.len() || target == position {
+                    return Err(ResponseError::BadName);
+                }
+                if written_end.is_none() {
+                    written_end = Some(position.checked_add(2).ok_or(ResponseError::BadName)?);
+                }
+                pointers += 1;
+                position = target;
+            }
+            _ => return Err(ResponseError::BadName),
+        }
+    }
+}
+
+/// Reads and expands one DNS name while preserving ASCII case.
+fn read_name(packet: &[u8], offset: usize) -> Result<(usize, Vec<u8>), ResponseError> {
+    let mut buf = [0_u8; EXPANDED_NAME_BUF_LEN];
+    let (end, len) = read_name_into_buf(packet, offset, &mut buf)?;
+    Ok((end, buf[..len].to_vec()))
+}
+
+/// Skip one wire name, mirroring the cache walk (see `query::skip_name`'s
+/// rules). `None` means the packet ends inside the name or the encoding is
+/// illegal.
+fn skip_name(packet: &[u8], mut offset: usize) -> Option<usize> {
+    loop {
+        let label = *packet.get(offset)?;
+        match label {
+            0 => return offset.checked_add(1),
+            value if value & 0xc0 == 0xc0 => {
+                let second = *packet.get(offset + 1)?;
+                let target = usize::from(value & 0x3f) << 8 | usize::from(second);
+                if target >= packet.len() {
+                    return None;
+                }
+                return offset.checked_add(2);
+            }
+            value if value & 0xc0 != 0 || value > 63 => return None,
+            value => {
+                offset = offset.checked_add(1 + usize::from(value))?;
+                if offset > packet.len() {
+                    return None;
+                }
+            }
+        }
+    }
+}
+
+/// Reads a big-endian u32 at `offset` (bounds guaranteed by the walk).
+fn read_u32(packet: &[u8], offset: usize) -> u32 {
+    u32::from_be_bytes([
+        packet[offset],
+        packet[offset + 1],
+        packet[offset + 2],
+        packet[offset + 3],
+    ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        ResponseError, TtlInfo, age_response_ttls, observe_answer_addresses,
+        observe_answer_records, observe_response_ttl, replace_response_ttls, validate_response,
+    };
+
+    const TYPE_OPT: u16 = 41;
+
+    fn hdr(flags: u8, rcode: u8, qd: u16, an: u16, ns: u16, ar: u16) -> Vec<u8> {
+        let mut b = vec![0x12, 0x34, flags, rcode | 0x80, 0, 0, 0, 0, 0, 0, 0, 0];
+        b[4..6].copy_from_slice(&qd.to_be_bytes());
+        b[6..8].copy_from_slice(&an.to_be_bytes());
+        b[8..10].copy_from_slice(&ns.to_be_bytes());
+        b[10..12].copy_from_slice(&ar.to_be_bytes());
+        b
+    }
+
+    fn name(labels: &[&str]) -> Vec<u8> {
+        let mut b = Vec::new();
+        for l in labels {
+            b.push(l.len() as u8);
+            b.extend_from_slice(l.as_bytes());
+        }
+        b.push(0);
+        b
+    }
+
+    fn question(labels: &[&str]) -> Vec<u8> {
+        let mut b = name(labels);
+        b.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]); // A IN
+        b
+    }
+
+    fn a_rr(ttl: u32, ip: &[u8]) -> Vec<u8> {
+        let mut b = vec![0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01]; // ptr(12) A IN
+        b.extend_from_slice(&ttl.to_be_bytes());
+        b.extend_from_slice(&[0x00, 0x04]);
+        b.extend_from_slice(ip);
+        b
+    }
+
+    fn rr(rrtype: u16, rdata: &[u8]) -> Vec<u8> {
+        let mut b = vec![0xc0, 0x0c]; // compressed owner
+        b.extend_from_slice(&rrtype.to_be_bytes());
+        b.extend_from_slice(&1_u16.to_be_bytes());
+        b.extend_from_slice(&10_u32.to_be_bytes());
+        b.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+        b.extend_from_slice(rdata);
+        b
+    }
+
+    fn opt(udp: u16, ttl: u32, options: &[u8]) -> Vec<u8> {
+        let mut b = vec![
+            0x00, 0x00, 0x29, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        b[3..5].copy_from_slice(&udp.to_be_bytes());
+        b[5..9].copy_from_slice(&ttl.to_be_bytes());
+        b[9..11].copy_from_slice(&((options.len() as u16).to_be_bytes()));
+        b.extend_from_slice(options);
+        b
+    }
+
+    fn resp_wire(answers: &[Vec<u8>], authorities: &[Vec<u8>], extras: &[Vec<u8>]) -> Vec<u8> {
+        let mut w = hdr(
+            0x81,
+            0,
+            1,
+            answers.len() as u16,
+            authorities.len() as u16,
+            extras.len() as u16,
+        );
+        w.extend(question(&["example", "org"]));
+        for sec in [answers, authorities, extras] {
+            for rr in sec {
+                w.extend_from_slice(rr);
+            }
+        }
+        w
+    }
+
+    #[test]
+    fn strips_one_root_opt_of_edns_version_zero() {
+        use super::strip_opt;
+        let plain = resp_wire(&[a_rr(60, &[192, 0, 2, 1])], &[], &[]);
+        let with_opt = resp_wire(&[a_rr(60, &[192, 0, 2, 1])], &[], &[opt(1232, 0x8000, &[])]);
+        assert_eq!(strip_opt(&with_opt).unwrap(), Some(plain.clone()));
+        assert_eq!(strip_opt(&plain).unwrap(), None, "no OPT");
+        let version_one = resp_wire(
+            &[a_rr(60, &[192, 0, 2, 1])],
+            &[],
+            &[opt(1232, 0x0001_0000, &[])],
+        );
+        assert_eq!(strip_opt(&version_one).unwrap(), None, "EDNS version 1");
+        let not_last = resp_wire(&[], &[], &[opt(1232, 0, &[]), a_rr(60, &[192, 0, 2, 2])]);
+        let stripped = strip_opt(&not_last).unwrap().expect("OPT before a record");
+        assert_eq!(&stripped[10..12], &[0, 1], "ARCOUNT");
+        assert!(stripped.ends_with(&[0, 4, 192, 0, 2, 2]));
+        let two = resp_wire(&[], &[], &[opt(1232, 0, &[]), opt(1232, 0, &[])]);
+        assert_eq!(strip_opt(&two).unwrap(), None, "two OPT records");
+        assert!(strip_opt(&with_opt[..with_opt.len() - 1]).is_err());
+    }
+
+    #[test]
+    fn removes_cnames_and_renames_answers_to_the_query_name() {
+        use super::{observe_answer_records, remove_cnames};
+        // example.org CNAME target.example.org (compressed), target A 192.0.2.7,
+        // an NS record in authority whose RDATA points into the dropped CNAME.
+        let mut cname_rdata = vec![6];
+        cname_rdata.extend_from_slice(b"target");
+        cname_rdata.extend_from_slice(&[0xc0, 0x0c]);
+        let cname = rr(5, &cname_rdata);
+        // The CNAME RDATA starts at 12 + 17 (question) + 12 (owner..rdlen) = 41.
+        let mut target_a = vec![0xc0, 41, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4];
+        target_a.extend_from_slice(&[192, 0, 2, 7]);
+        let ns = rr(2, &[0xc0, 41]);
+        let packet = resp_wire(&[cname, target_a], &[ns], &[opt(1232, 0, &[])]);
+        validate_response(&packet).unwrap();
+        let out = remove_cnames(&packet, &name(&["Example", "ORG"]))
+            .unwrap()
+            .unwrap();
+        validate_response(&out).unwrap();
+        assert_eq!(u16::from_be_bytes([out[6], out[7]]), 1, "one answer left");
+        assert_eq!(
+            &out[12 + 17..12 + 19],
+            &[0xc0, 0x0c],
+            "owner points at the question"
+        );
+        let answers = observe_answer_records(&out).unwrap();
+        assert_eq!(answers.len(), 1);
+        assert_eq!(
+            (answers[0].rrtype, answers[0].data.as_str()),
+            (1, "192.0.2.7")
+        );
+        let target = name(&["target", "example", "org"]);
+        let mut ns_rdata = (target.len() as u16).to_be_bytes().to_vec();
+        ns_rdata.extend_from_slice(&target);
+        assert!(
+            out.windows(ns_rdata.len())
+                .any(|w| w == ns_rdata.as_slice()),
+            "the NS RDATA no longer points into the dropped CNAME"
+        );
+        // A different query name is written out in full.
+        let other = remove_cnames(&packet, &name(&["other", "test"]))
+            .unwrap()
+            .unwrap();
+        assert!(
+            other
+                .windows(12)
+                .any(|w| w == name(&["other", "test"]).as_slice())
+        );
+        // Nothing to do without an address next to the CNAME.
+        let only_cname = resp_wire(&[rr(5, &[0xc0, 0x0c])], &[], &[]);
+        assert_eq!(
+            remove_cnames(&only_cname, &name(&["example", "org"])).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn accepts_valid_responses() {
+        let simple = resp_wire(&[a_rr(60, &[192, 0, 2, 1])], &[], &[]);
+        let mixed = resp_wire(
+            &[a_rr(60, &[192, 0, 2, 1]), a_rr(120, &[192, 0, 2, 2])],
+            &[a_rr(30, &[198, 51, 100, 1])],
+            &[opt(1232, 0x8000, &[])],
+        );
+        let empty = resp_wire(&[], &[], &[]);
+        let only_opt = resp_wire(&[], &[], &[opt(1232, 0x8000, &[])]);
+        let mut nxdomain = resp_wire(&[], &[], &[]);
+        nxdomain[3] = 0x83; // RCODE NXDOMAIN
+
+        let mut uncompressed = name(&["www", "example", "org"]);
+        uncompressed.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]);
+        uncompressed.extend_from_slice(&60u32.to_be_bytes());
+        uncompressed.extend_from_slice(&[0x00, 0x04, 192, 0, 2, 9]);
+
+        let mut no_question = hdr(0x81, 0, 0, 1, 0, 0);
+        no_question.extend(question(&["example", "org"]));
+        no_question.extend_from_slice(&[0x00, 0x00, 0x00, 0x3c, 0x00, 0x04, 1, 2, 3, 4]);
+
+        let mut self_ptr_question = hdr(0x81, 0, 1, 0, 0, 0);
+        self_ptr_question.extend_from_slice(&[0xc0, 0x0c]);
+        self_ptr_question.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]);
+
+        let mut trailing = resp_wire(&[a_rr(60, &[1, 2, 3, 4])], &[], &[]);
+        trailing.extend_from_slice(&[0xff, 0x00]);
+
+        for wire in [
+            simple,
+            mixed,
+            empty,
+            only_opt,
+            nxdomain,
+            resp_wire(&[uncompressed], &[], &[]),
+            no_question,
+            self_ptr_question,
+            trailing,
+        ] {
+            validate_response(&wire).unwrap_or_else(|e| panic!("rejected: {e:?}"));
+        }
+    }
+
+    #[test]
+    fn answer_projection_preserves_order_and_uncommon_types() {
+        let wire = resp_wire(
+            &[
+                a_rr(60, &[192, 0, 2, 1]),
+                rr(16, &[3, b'o', b'n', b'e', 3, b't', b'w', b'o']),
+                rr(99, &[0xde, 0xad]),
+            ],
+            &[],
+            &[],
+        );
+        let answers = observe_answer_records(&wire).expect("answer projection");
+        assert_eq!(answers.len(), 3);
+        assert_eq!(answers[0].data, "192.0.2.1");
+        assert_eq!(answers[0].ttl, 60);
+        assert_eq!(answers[1].data, "one two");
+        assert_eq!(answers[2].rrtype, 99);
+        assert_eq!(answers[2].data, r"\# 2 dead");
+    }
+
+    #[test]
+    fn answer_projection_rejects_malformed_known_rdata_without_partial_answers() {
+        let wire = resp_wire(&[a_rr(60, &[192, 0, 2, 1]), rr(1, &[192, 0, 2])], &[], &[]);
+        assert_eq!(
+            observe_answer_records(&wire),
+            Err(ResponseError::InvalidRecordData)
+        );
+    }
+
+    #[test]
+    fn answer_projection_keeps_a_large_ordered_answer_set_without_eviction() {
+        let answers: Vec<_> = (0..1024)
+            .map(|index| {
+                let octets = [192, 0, (index / 256) as u8, (index % 256) as u8];
+                a_rr(index as u32, &octets)
+            })
+            .collect();
+        let wire = resp_wire(&answers, &[], &[]);
+        let projected = observe_answer_records(&wire).expect("large answer projection");
+        assert_eq!(projected.len(), 1024);
+        assert_eq!(projected.first().expect("first answer").ttl, 0);
+        assert_eq!(projected.last().expect("last answer").ttl, 1023);
+        let projection_bytes = projected.capacity() * std::mem::size_of::<super::AnswerRecord>()
+            + projected
+                .iter()
+                .map(|answer| answer.data.capacity())
+                .sum::<usize>();
+        println!(
+            "large-answer projection: records={} projection_bytes={} bytes_per_record={}.{:02}",
+            projected.len(),
+            projection_bytes,
+            projection_bytes / projected.len(),
+            (projection_bytes % projected.len()) * 100 / projected.len()
+        );
+        assert!(projection_bytes > projected.len());
+    }
+
+    #[test]
+    fn answer_projection_rejects_trailing_name_rdata_and_escapes_labels() {
+        let malformed = resp_wire(&[rr(5, &[0xc0, 0x0c, 0xaa])], &[], &[]);
+        assert_eq!(
+            observe_answer_records(&malformed),
+            Err(ResponseError::InvalidRecordData)
+        );
+
+        let escaped = resp_wire(&[rr(5, &[3, b'a', b'.', b'\\', 0])], &[], &[]);
+        let answers = observe_answer_records(&escaped).expect("escaped DNS name");
+        assert_eq!(answers[0].data, r"a\.\\.");
+    }
+
+    #[test]
+    fn observes_only_answer_addresses_but_validates_every_declared_section() {
+        let wire = resp_wire(
+            &[
+                rr(5, &[0xc0, 0x0c]), // CNAME is never an address candidate.
+                a_rr(10, &[192, 0, 2, 10]),
+                rr(
+                    28,
+                    &[0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+                ),
+            ],
+            &[a_rr(10, &[198, 51, 100, 1])],
+            &[rr(
+                28,
+                &[0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2],
+            )],
+        );
+        assert_eq!(
+            observe_answer_addresses(&wire).expect("valid answer observation"),
+            vec![
+                "192.0.2.10".parse::<std::net::IpAddr>().expect("IPv4"),
+                "2001:db8::1".parse::<std::net::IpAddr>().expect("IPv6"),
+            ]
+        );
+
+        let malformed_answer = resp_wire(&[rr(1, &[192, 0, 2])], &[], &[]);
+        assert_eq!(
+            observe_answer_addresses(&malformed_answer),
+            Err(ResponseError::InvalidRecordData)
+        );
+        let malformed_authority = resp_wire(&[], &[rr(28, &[0; 15])], &[]);
+        assert_eq!(
+            observe_answer_addresses(&malformed_authority),
+            Err(ResponseError::InvalidRecordData)
+        );
+
+        let mut truncated_extra = resp_wire(&[a_rr(10, &[192, 0, 2, 10])], &[], &[]);
+        truncated_extra[10..12].copy_from_slice(&1_u16.to_be_bytes());
+        assert_eq!(
+            observe_answer_addresses(&truncated_extra),
+            Err(ResponseError::BadName)
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_responses() {
+        let mut q_long_label = hdr(0x81, 0, 1, 0, 0, 0);
+        q_long_label.extend_from_slice(&[0x40]);
+        q_long_label.extend([0; 64]);
+        q_long_label.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]);
+
+        let mut q_oob_ptr = hdr(0x81, 0, 1, 0, 0, 0);
+        q_oob_ptr.extend_from_slice(&[0xc0, 0x20]);
+        q_oob_ptr.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]);
+
+        let mut q_truncated = hdr(0x81, 0, 1, 0, 0, 0);
+        q_truncated.extend(name(&["example", "org"]));
+        q_truncated.extend_from_slice(&[0x00, 0x01]);
+
+        let mut bad_rr = vec![0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01];
+        bad_rr.extend_from_slice(&60u32.to_be_bytes());
+        bad_rr.extend_from_slice(&[0x00, 0xc8]);
+        let record_length_overflow = resp_wire(&[bad_rr], &[], &[]);
+
+        let mut declared_missing = resp_wire(&[a_rr(60, &[1, 2, 3, 4])], &[], &[]);
+        declared_missing[6..8].copy_from_slice(&2u16.to_be_bytes());
+
+        let mut bad_owner = vec![0x80];
+        bad_owner.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]);
+        bad_owner.extend_from_slice(&60u32.to_be_bytes());
+        bad_owner.extend_from_slice(&[0x00, 0x04, 1, 2, 3, 4]);
+        let bad_owner_name = resp_wire(&[bad_owner], &[], &[]);
+
+        let cases = vec![
+            (Vec::new(), ResponseError::TooShort),
+            (vec![1, 2, 3, 4, 5, 6], ResponseError::TooShort),
+            // Header-only with QD=1: the question name has no bytes, so the
+            // walk reports BadName (matching the Go oracle's "question name at
+            // offset" classification; both are ErrMalformedResponse there).
+            (hdr(0x81, 0, 1, 0, 0, 0), ResponseError::BadName),
+            (q_long_label, ResponseError::BadName),
+            (q_oob_ptr, ResponseError::BadName),
+            (q_truncated, ResponseError::TooShort),
+            (record_length_overflow, ResponseError::TruncatedRecord),
+            // AN=2 but only one answer: the second record's name runs past the
+            // end of the packet, so the walk reports BadName ("record name at
+            // offset"), matching the Go oracle's classification.
+            (declared_missing, ResponseError::BadName),
+            (bad_owner_name, ResponseError::BadName),
+        ];
+        for (i, (wire, want)) in cases.into_iter().enumerate() {
+            match validate_response(&wire) {
+                Err(got) => assert_eq!(got, want, "case {i}"),
+                Ok(info) => panic!("case {i} expected {want:?}, got info {info:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_non_response() {
+        // A wire-legal query is not a response (QR clear).
+        let mut q = hdr(0x01, 0, 1, 0, 0, 0);
+        q.extend(question(&["example", "org"]));
+        assert_eq!(validate_response(&q), Err(ResponseError::NotResponse));
+    }
+
+    #[test]
+    fn observes_minimal_ttl_and_count() {
+        let wire = resp_wire(
+            &[a_rr(60, &[192, 0, 2, 1]), a_rr(120, &[192, 0, 2, 2])],
+            &[a_rr(30, &[198, 51, 100, 1])],
+            &[opt(1232, 0x8000, &[])],
+        );
+        let info = observe_response_ttl(&wire).unwrap();
+        assert_eq!(
+            info,
+            TtlInfo {
+                minimal_ttl: 30,
+                record_count: 3,
+            }
+        );
+    }
+
+    #[test]
+    fn observes_zero_when_no_records() {
+        let cases = vec![
+            resp_wire(&[], &[], &[]),
+            resp_wire(&[], &[], &[opt(1232, 0x8000, &[])]),
+        ];
+        for wire in cases {
+            let info = observe_response_ttl(&wire).unwrap();
+            assert_eq!(
+                info,
+                TtlInfo {
+                    minimal_ttl: 0,
+                    record_count: 0,
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn ages_each_non_opt_and_saturates_at_zero() {
+        // 17s age on ttls 60,120,30 -> 43,103,13; OPT DO flags preserved.
+        let wire = resp_wire(
+            &[a_rr(60, &[192, 0, 2, 1]), a_rr(120, &[192, 0, 2, 2])],
+            &[a_rr(30, &[198, 51, 100, 1])],
+            &[opt(1232, 0x8000, &[])],
+        );
+        let aged = age_response_ttls(&wire, 17).unwrap();
+        let non_opt: Vec<u32> = ttl_offsets(&aged)
+            .into_iter()
+            .filter(|(_, is_opt)| !is_opt)
+            .map(|(off, _)| u32::from_be_bytes(aged[off..off + 4].try_into().unwrap()))
+            .collect();
+        assert_eq!(non_opt, vec![43, 103, 13]);
+        // OPT TTL bytes untouched (DO flags).
+        let opt_off = ttl_offsets(&aged)
+            .into_iter()
+            .find(|(_, is_opt)| *is_opt)
+            .map(|(off, _)| off)
+            .expect("OPT present");
+        assert_eq!(
+            u32::from_be_bytes(aged[opt_off..opt_off + 4].try_into().unwrap()),
+            0x8000
+        );
+        // The walk itself is unchanged by aging; input untouched.
+        assert_eq!(
+            ttl_offsets(&aged),
+            ttl_offsets(&wire),
+            "aging must not change record layout"
+        );
+
+        // Saturation: ttl 3 aged by 10 = 0.
+        let wire2 = resp_wire(&[a_rr(3, &[192, 0, 2, 1])], &[], &[]);
+        let aged2 = age_response_ttls(&wire2, 10).unwrap();
+        let off2 = ttl_offsets(&aged2)[0].0;
+        assert_eq!(
+            u32::from_be_bytes(aged2[off2..off2 + 4].try_into().unwrap()),
+            0
+        );
+
+        // Zero elapsed is a no-op.
+        assert_eq!(age_response_ttls(&wire, 0).unwrap(), wire);
+    }
+
+    #[test]
+    fn policy_clamp_all_sections_preserves_opt_and_fails_atomically() {
+        let wire = resp_wire(
+            &[a_rr(2, &[192, 0, 2, 1]), a_rr(60, &[192, 0, 2, 2])],
+            &[a_rr(200, &[198, 51, 100, 1])],
+            &[a_rr(7, &[203, 0, 113, 1]), opt(1232, 0x8000, &[])],
+        );
+        for (min, max, expected) in [
+            (10, 100, vec![10, 60, 100, 10]),
+            (0, 0, vec![2, 60, 200, 7]),
+            (300, 10, vec![10, 10, 10, 10]),
+        ] {
+            let output = super::clamp_response_ttls(&wire, min, max).unwrap();
+            let actual: Vec<u32> = ttl_offsets(&output)
+                .into_iter()
+                .filter(|(_, is_opt)| !is_opt)
+                .map(|(offset, _)| {
+                    u32::from_be_bytes(output[offset..offset + 4].try_into().unwrap())
+                })
+                .collect();
+            assert_eq!(actual, expected);
+            let offset = ttl_offsets(&wire)
+                .into_iter()
+                .find(|(_, opt)| *opt)
+                .unwrap()
+                .0;
+            assert_eq!(&output[offset..], &wire[offset..]);
+        }
+        let mut broken = wire.clone();
+        broken.pop();
+        let original = broken.clone();
+        assert!(super::clamp_response_ttls(&broken, 10, 100).is_err());
+        assert_eq!(broken, original);
+    }
+
+    #[test]
+    fn replaces_ttls_skipping_opt() {
+        let wire = resp_wire(
+            &[a_rr(60, &[192, 0, 2, 1]), a_rr(120, &[192, 0, 2, 2])],
+            &[a_rr(30, &[198, 51, 100, 1])],
+            &[opt(1232, 0x8000, &[])],
+        );
+        let out = replace_response_ttls(&wire, 5).unwrap();
+        let non_opt: Vec<u32> = ttl_offsets(&out)
+            .into_iter()
+            .filter(|(_, is_opt)| !is_opt)
+            .map(|(off, _)| u32::from_be_bytes(out[off..off + 4].try_into().unwrap()))
+            .collect();
+        assert_eq!(non_opt, vec![5, 5, 5]);
+        // OPT DO flags preserved.
+        let opt_off = ttl_offsets(&out)
+            .into_iter()
+            .find(|(_, is_opt)| *is_opt)
+            .map(|(off, _)| off)
+            .expect("OPT present");
+        assert_eq!(
+            u32::from_be_bytes(out[opt_off..opt_off + 4].try_into().unwrap()),
+            0x8000
+        );
+    }
+
+    /// Returns (ttl_offset, is_opt) for every record, walking the packet the
+    /// same way the production walker does. Test helper only: asserts the
+    /// production offsets map to the same layout on aging/replacement.
+    fn ttl_offsets(packet: &[u8]) -> Vec<(usize, bool)> {
+        let an = usize::from(u16::from_be_bytes([packet[6], packet[7]]));
+        let ns = usize::from(u16::from_be_bytes([packet[8], packet[9]]));
+        let ar = usize::from(u16::from_be_bytes([packet[10], packet[11]]));
+        let mut pos = 12;
+        // question: skip its name + 4.
+        let mut p = pos;
+        loop {
+            let label = packet[p];
+            if label == 0 {
+                p += 1;
+                break;
+            }
+            if label & 0xc0 == 0xc0 {
+                p += 2;
+                break;
+            }
+            p += 1 + usize::from(label);
+        }
+        pos = p + 4;
+        let mut out = Vec::new();
+        for _ in 0..an + ns + ar {
+            let mut p = pos;
+            loop {
+                let label = packet[p];
+                if label == 0 {
+                    p += 1;
+                    break;
+                }
+                if label & 0xc0 == 0xc0 {
+                    p += 2;
+                    break;
+                }
+                p += 1 + usize::from(label);
+            }
+            let rrtype = u16::from_be_bytes([packet[p], packet[p + 1]]);
+            let rdlen = usize::from(u16::from_be_bytes([packet[p + 8], packet[p + 9]]));
+            out.push((p + 4, rrtype == TYPE_OPT));
+            pos = p + 10 + rdlen;
+        }
+        out
+    }
+
+    #[test]
+    fn cache_wire_fixture_parity() {
+        // Bit-for-bit copy of rust/cache-core wire.rs
+        // response_with_compressed_answer_and_opt(60, 0x0000_8000) with answer
+        // TTL at offset 35 and OPT TTL at offset 50. A direct age of 17 must
+        // produce the same bytes cache-core produces (ttl 43 at 35, DO flags
+        // 0x00008000 preserved at 50), and the input must remain untouched.
+        let mut packet = vec![
+            0x12, 0x34, 0x81, 0x80, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x07, b'e',
+            b'x', b'a', b'm', b'p', b'l', b'e', 0x03, b'o', b'r', b'g', 0x00, 0x00, 0x01, 0x00,
+            0x01, 0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0x00, 0x04, 192, 0, 2, 1, 0x00,
+            0x00, 0x29, 0x04, 0xd0, 0, 0, 0, 0, 0x00, 0x00,
+        ];
+        packet[35..39].copy_from_slice(&60u32.to_be_bytes());
+        packet[50..54].copy_from_slice(&0x0000_8000u32.to_be_bytes());
+        assert_eq!(packet.len(), 56);
+
+        let aged = age_response_ttls(&packet, 17).unwrap();
+        assert_eq!(&aged[35..39], &43u32.to_be_bytes()[..]);
+        assert_eq!(&aged[50..54], &0x0000_8000u32.to_be_bytes()[..]);
+        // Input untouched.
+        assert_eq!(&packet[35..39], &60u32.to_be_bytes()[..]);
+        assert_eq!(&packet[50..54], &0x0000_8000u32.to_be_bytes()[..]);
+
+        let info = observe_response_ttl(&packet).unwrap();
+        assert_eq!(
+            info,
+            TtlInfo {
+                minimal_ttl: 60,
+                record_count: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn rejects_truncated_rr_without_partial_output() {
+        let mut packet = resp_wire(&[a_rr(60, &[192, 0, 2, 1])], &[], &[]);
+        let ttl_before = u32::from_be_bytes(packet[35..39].try_into().unwrap());
+        packet.truncate(40);
+        assert_eq!(
+            age_response_ttls(&packet, 1),
+            Err(ResponseError::TruncatedRecord)
+        );
+        assert_eq!(
+            u32::from_be_bytes(packet[35..39].try_into().unwrap()),
+            ttl_before
+        );
+    }
+
+    #[test]
+    fn single_pass_audit_wire_matches_metadata_and_answer_records_on_edge_cases() {
+        use super::{
+            AnswerRecord, AuditRdata, format_raw_rdata_into, format_txt_rdata_into,
+            observe_response_metadata, observe_response_rcode, observe_wire_for_audit,
+            render_wire_name_into,
+        };
+
+        let render_audit = |wire: &[u8]| {
+            let mut rendered = Vec::new();
+            let outcome = observe_wire_for_audit(wire, |rrtype, ttl, rdata| {
+                let mut data = String::new();
+                match rdata {
+                    AuditRdata::A(octets) => {
+                        data = std::net::Ipv4Addr::from(octets).to_string();
+                    }
+                    AuditRdata::Aaaa(octets) => {
+                        data = std::net::Ipv6Addr::from(octets).to_string();
+                    }
+                    AuditRdata::ExpandedName(name) => render_wire_name_into(name, &mut data),
+                    AuditRdata::Txt(raw) => format_txt_rdata_into(raw, &mut data).unwrap(),
+                    AuditRdata::Raw(raw) => format_raw_rdata_into(raw, &mut data),
+                }
+                rendered.push(AnswerRecord { rrtype, ttl, data });
+            });
+            (outcome, rendered)
+        };
+
+        // 255-byte non-zero labels + trailing 0 = 256-byte expanded name.
+        let mut max_name = Vec::new();
+        for _ in 0..3 {
+            max_name.push(63);
+            max_name.extend_from_slice(&[b'a'; 63]);
+        }
+        max_name.push(62);
+        max_name.extend_from_slice(&[b'b'; 62]);
+        max_name.push(0);
+        assert_eq!(max_name.len(), 256);
+
+        // Self-pointer question with OPT extended rcode (read_name fails -> base rcode).
+        let mut self_ptr_opt = hdr(0x81, 0, 1, 0, 0, 1);
+        self_ptr_opt.extend_from_slice(&[0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01]);
+        self_ptr_opt.extend_from_slice(&opt(1232, 0x0100_0000, &[]));
+
+        // Invalid answer RDATA followed by valid OPT extended rcode (rcode keeps OPT ext!).
+        let bad_a_with_opt = resp_wire(&[rr(1, &[192, 0, 2])], &[], &[opt(1232, 0x0100_0000, &[])]);
+
+        // Invalid answer RDATA followed by truncated second answer (answer_error stays
+        // InvalidRecordData, while rcode falls back to base_rcode).
+        let mut bad_a_then_trunc = resp_wire(
+            &[rr(1, &[192, 0, 2]), a_rr(60, &[192, 0, 2, 1])],
+            &[],
+            &[opt(1232, 0x0100_0000, &[])],
+        );
+        bad_a_then_trunc.truncate(bad_a_then_trunc.len() - 12);
+
+        // TXT with empty chunks, multi-chunks, and invalid UTF-8 bytes.
+        let txt_complex = resp_wire(
+            &[
+                rr(16, &[]),
+                rr(16, &[0, 0]),
+                rr(16, &[4, 0xff, 0xfe, b'o', b'k', 2, 0xc3, 0x28]),
+            ],
+            &[],
+            &[],
+        );
+
+        // MX with 2-byte preference + compressed exchange name, NS, PTR, empty raw.
+        let mut mx_rdata = vec![0x00, 0x0a];
+        mx_rdata.extend_from_slice(&[4, b'm', b'a', b'i', b'l', 0xc0, 0x0c]);
+        let rich = resp_wire(
+            &[
+                a_rr(60, &[192, 0, 2, 1]),
+                rr(
+                    28,
+                    &[0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9],
+                ),
+                rr(2, &[2, b'n', b's', 0xc0, 0x0c]),
+                rr(5, &max_name),
+                rr(12, &[0]),
+                rr(15, &mx_rdata),
+                rr(65000, &[]),
+                rr(65001, &[0x00, 0xab, 0xff]),
+            ],
+            &[],
+            &[opt(1232, 0x0200_8000, &[])],
+        );
+
+        // Non-response (QR=0), short packets, empty packet.
+        let qr0 = hdr(0x01, 5, 1, 0, 0, 0);
+
+        let cases: Vec<Vec<u8>> = vec![
+            vec![],
+            vec![0x12, 0x34, 0x81],
+            vec![0x12, 0x34, 0x81, 0x83],
+            qr0,
+            self_ptr_opt,
+            bad_a_with_opt,
+            bad_a_then_trunc,
+            txt_complex,
+            rich,
+        ];
+
+        for wire in &cases {
+            let base = u16::from(wire.get(3).copied().unwrap_or_default() & 0x0f);
+            let expected_rcode = observe_response_metadata(wire)
+                .map(|m| m.rcode)
+                .unwrap_or(base);
+            assert_eq!(observe_response_rcode(wire), expected_rcode);
+
+            let (outcome, rendered) = render_audit(wire);
+            assert_eq!(outcome.rcode, expected_rcode);
+            match observe_answer_records(wire) {
+                Ok(expected_answers) => {
+                    assert_eq!(outcome.answer_error, None);
+                    assert_eq!(rendered, expected_answers);
+                    let expected_raw = expected_answers
+                        .iter()
+                        .any(|r| !matches!(r.rrtype, 1 | 2 | 5 | 12 | 15 | 16 | 28));
+                    assert_eq!(outcome.has_raw, expected_raw);
+                }
+                Err(expected_err) => {
+                    assert_eq!(outcome.answer_error, Some(expected_err));
+                    assert!(!outcome.has_raw);
+                }
+            }
+        }
+    }
+}

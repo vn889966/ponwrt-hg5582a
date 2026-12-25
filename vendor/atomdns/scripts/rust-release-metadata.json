@@ -1,0 +1,9 @@
+{
+  "format": 1,
+  "channel": "rust",
+  "required_config_schema": 8,
+  "config_package_id": "rust-config-schema-8",
+  "config": {
+    "sha256": "e940c3107ef4fef072875f843237de1781343e827dc4942d9d24646b26a9c1c4"
+  }
+}

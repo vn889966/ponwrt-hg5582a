@@ -1,0 +1,8 @@
+.worktrees/
+.zig-cache/
+zig-out/
+build/
+.serena/
+auto-discovery.json
+net_static.json
+net_static.json.bak

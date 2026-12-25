@@ -1,0 +1,612 @@
+name: Build OpenWrt APK (amd64 / arm64)
+
+# 只产出 apk（apk-tools 3.x），面向 OpenWrt / ImmortalWrt 25.X 与 SNAPSHOT；
+# 不产出 opkg/ipk（24.10 及更早），也不打 mips / armv7 等 32 位架构。
+#
+# 流程：先按 CPU 架构编出静态 musl 二进制（amd64 / arm64 各一次），
+# 再按包架构用 OpenWrt 25.12 SDK 打包（每个 arch 只打一次）。
+# apk 内是静态 musl 二进制，不链接目标系统 libc，同一 arch 的包对
+# OpenWrt 25.12 / SNAPSHOT / ImmortalWrt 25.12 通用，不需要按发行线
+# 重复下载 SDK、重复编译（旧矩阵是 3 arch × 3 distro = 9 次）。
+#
+# 平台矩阵与兼容发行线放在 .github/matrix.json，不要再往本文件里塞 arch 名单。
+
+on:
+  push:
+    tags:
+      - 'v*'
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version (vX.Y.Z)'
+        required: true
+        default: 'v1.0.3'
+      publish:
+        description: 'Create/update the GitHub Release for this version'
+        type: boolean
+        default: false
+
+# 默认最小权限：只有 release job 需要写
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # 上游 AtomDNS：版本、commit 与配置包哈希不写死。prepare 阶段从 GitHub
+  # Releases API 解析最新正式版，下载后仍按 API 给出的 digest 校验，既自动
+  # 跟进上游又不放弃供应链完整性验证。
+  UPSTREAM_REPO: jasonxtt/atomdns
+  # rustup 基线工具链；若上游 Cargo.toml 的 rust-version 更高，prepare 自动抬高
+  RUST_TOOLCHAIN: '1.96.0'
+  ZIGLANG_VERSION: '0.17.1'
+  CARGO_ZIGBUILD_VERSION: '0.24.1'
+  # 打包用的 SDK：OpenWrt 25.12 最新正式版。产物是通用 apk，
+  # 兼容发行线登记在 .github/matrix.json 的 compatible，不参与编译。
+  # SDK URL 由 sdk_base_template 用 @OPENWRT_RELEASE@ 展开，
+  # 这里只留版本号一处（旧版把整串 URL 也写了一遍，升级小版本容易漏改）。
+  OPENWRT_RELEASE: '25.12.6'
+  # 复现构建的缺省时间基准（2026-11-10 UTC）；有 head_commit 时由 prepare 折算成
+  # epoch 并经 job 输出下发，见 needs.prepare.outputs.epoch
+  SOURCE_DATE_EPOCH: '1794268800'
+
+jobs:
+  lint:
+    name: Lint (shell / python / js / json / package structure)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Shell syntax + shellcheck
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t SH < <(git ls-files '*.sh' 'files/etc/init.d/*' 'files/usr/bin/*')
+          printf '%s\n' "${SH[@]}"
+          for f in "${SH[@]}"; do sh -n "$f"; done
+          # runner 自带 shellcheck
+          # SC1091: 不跟踪 /etc/rc.common 这类外部 source
+          # SC1007: `CDPATH= cd -- ...` 是给单条命令传空环境变量，不是赋值笔误
+          shellcheck -S warning -e SC1091,SC1007 "${SH[@]}"
+
+      - name: Python syntax
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m py_compile scripts/*.py tools/*.py
+
+      - name: JavaScript syntax
+        shell: bash
+        run: |
+          set -euo pipefail
+          for f in $(git ls-files 'luci-app-atomdns/**/*.js'); do node --check "$f"; done
+
+      - name: JSON + repo metadata checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          for f in $(git ls-files '*.json'); do python3 -m json.tool "$f" >/dev/null || exit 1; done
+          python3 -c "import yaml,sys,glob; [yaml.safe_load(open(p)) for p in glob.glob('.github/workflows/*.yml')]; print('workflow yaml OK')"
+          python3 tools/check_pkg_structure.py
+
+      - name: crlf / tabs sanity
+        shell: bash
+        run: |
+          set -euo pipefail
+          if grep -rlU $'\r' --include='*.sh' --include='*.js' --include='*.py' . 2>/dev/null; then
+            echo "::error::上面这些文件带 CRLF，设备上 /bin/sh 会因为 \\r 报错"
+            exit 1
+          fi
+
+  prepare:
+    name: Prepare matrix
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      tag: ${{ steps.version.outputs.tag }}
+      number: ${{ steps.version.outputs.number }}
+      package-release: ${{ steps.version.outputs.package_release }}
+      epoch: ${{ steps.version.outputs.epoch }}
+      upstream_tag: ${{ steps.upstream.outputs.upstream_tag }}
+      upstream_version: ${{ steps.upstream.outputs.upstream_version }}
+      upstream_commit: ${{ steps.upstream.outputs.upstream_commit }}
+      config_sha256: ${{ steps.upstream.outputs.config_sha256 }}
+      rust_toolchain: ${{ steps.upstream.outputs.rust_toolchain }}
+    steps:
+      - uses: actions/checkout@v7
+
+      # 自动适配上游：不固定 tag / commit / 配置包哈希。每次构建都取上游最新
+      # 正式版；tag→commit 与 release asset digest 均来自 GitHub API。
+      - name: Resolve latest upstream release
+        id: upstream
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/${UPSTREAM_REPO}/releases/latest" > /tmp/upstream-release.json
+          TAG=$(python3 -c 'import json; print(json.load(open("/tmp/upstream-release.json"))["tag_name"])')
+          gh api "repos/${UPSTREAM_REPO}/commits/${TAG}" --jq .sha > /tmp/upstream-commit.txt
+          gh api "repos/${UPSTREAM_REPO}/contents/rust/Cargo.toml?ref=${TAG}" --jq .content \
+            | base64 -d > /tmp/upstream-cargo.toml
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, os, re
+
+          release = json.load(open("/tmp/upstream-release.json", encoding="utf-8"))
+          tag = release["tag_name"]
+          commit = open("/tmp/upstream-commit.txt", encoding="utf-8").read().strip()
+          if not re.fullmatch(r"[0-9a-f]{40}", commit):
+              raise SystemExit(f"上游 {tag} 的 commit 解析失败: {commit!r}")
+
+          asset = next((a for a in release["assets"] if a["name"] == "config_rust.zip"), None)
+          if asset is None:
+              raise SystemExit(f"上游 {tag} 没有 config_rust.zip 资产")
+          digest = (asset.get("digest") or "").lower()
+          sha = digest.split(":", 1)[1] if digest.startswith("sha256:") else ""
+          if not re.fullmatch(r"[0-9a-f]{64}", sha):
+              raise SystemExit(f"上游 config_rust.zip 缺少可用的 sha256 digest: {digest!r}")
+
+          base = os.environ["RUST_TOOLCHAIN"]
+          cargo = open("/tmp/upstream-cargo.toml", encoding="utf-8").read()
+          found = re.search(r'(?m)^rust-version\s*=\s*"([0-9]+(?:\.[0-9]+)*)"', cargo)
+          need = found.group(1) if found else ""
+          def vt(value):
+              return tuple(int(x) for x in value.split("."))
+          toolchain = base
+          if need and vt(need) > vt(base):
+              toolchain = need if need.count(".") >= 2 else need + ".0"
+          version = tag[1:] if re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag) else ""
+          if not version:
+              raise SystemExit(f"上游最新正式版 tag 格式不符合 vX.Y.Z: {tag}")
+
+          print(f"upstream_tag={tag}")
+          print(f"upstream_version={version}")
+          print(f"upstream_commit={commit}")
+          print(f"config_sha256={sha}")
+          print(f"rust_toolchain={toolchain}")
+          PY
+          echo "upstream: ${TAG} @ $(cat /tmp/upstream-commit.txt)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Resolve version
+        id: version
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          # 三类事件都要给出版本号：
+          # - tag push 用 ref 名；workflow_dispatch 用输入；
+          # - pull_request 的 GITHUB_REF_NAME 是 “<n>/merge”，不是版本号，
+          #   这里退回 Makefile 的 PKG_VERSION 缺省值，只做构建演练
+          #   （release job 的 if 条件本来就不会在 PR 上触发发布）。
+          # 所有来自事件/输入的值都经环境变量传入，不直接拼接进脚本，避免注入。
+          case "${EVENT_NAME}" in
+            workflow_dispatch) V="${INPUT_VERSION}" ;;
+            pull_request)
+              V="v$(sed -n 's/^PKG_VERSION?=\(.*\)$/\1/p' Makefile | head -n1)"
+              echo "PR 构建演练：版本取 Makefile 缺省 ${V}" ;;
+            *) V="${REF_NAME}" ;;
+          esac
+          # 严格校验：tag/dispatch 输入会进入后续 shell、文件名和 gh 参数，
+          # 不能再接受 `v1.2.3;...` 这类带额外字符的值。
+          if ! printf '%s' "$V" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "version must look like vX.Y.Z (got '$V')" >&2
+            exit 1
+          fi
+          echo "tag=$V" >> "$GITHUB_OUTPUT"
+          echo "number=${V#v}" >> "$GITHUB_OUTPUT"
+          # apk 的 -rN 从 Makefile 读，避免 CI 与 Makefile 两边各写一份
+          PR=$(sed -n 's/^PKG_RELEASE?=\(.*\)$/\1/p' Makefile | head -n1)
+          case "$PR" in
+            ''|*[!0-9]*) echo "Makefile 里没有合法的 PKG_RELEASE?=（得到 '$PR'）" >&2; exit 1 ;;
+          esac
+          echo "package_release=$PR" >> "$GITHUB_OUTPUT"
+          # 复现构建的时间基准：优先本次提交的时间，取不到就用缺省值
+          STAMP=$(git log -1 --pretty=%ct 2>/dev/null || true)
+          case "$STAMP" in ''|*[!0-9]*) STAMP=1794268800 ;; esac
+          echo "epoch=$STAMP" >> "$GITHUB_OUTPUT"
+          # 版本号必须与 Makefile 缺省一致，或有意识地在 make 时覆盖
+          MV=$(sed -n 's/^PKG_VERSION?=\(.*\)$/\1/p' Makefile | head -n1)
+          if [ "${MV}" != "${V#v}" ]; then
+            echo "::warning::Makefile 的 PKG_VERSION?=${MV}，本次 tag 是 ${V}；构建时会以 tag 为准"
+          fi
+
+      - name: Build platform matrix (one SDK, one build per arch)
+        id: plan
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' > /tmp/matrix.json
+          import json, os
+
+          spec = json.load(open(".github/matrix.json", encoding="utf-8"))
+          sdk = spec["sdk"]
+          base = sdk.get("sdk_base", "")
+          if not base and sdk.get("sdk_base_template"):
+              var = sdk.get("release_var", "")
+              ver = os.environ.get(var, "")
+              if not ver:
+                  raise SystemExit(f"缺少环境变量 {var}（{sdk['source']}）")
+              base = sdk["sdk_base_template"].replace(f"@{var}@", ver)
+          if not base:
+              raise SystemExit(f"{sdk['source']} 既没有 sdk_base 也没有 sdk_base_template")
+
+          # 每个包架构只打一次：静态 musl 二进制不依赖发行线，
+          # 同一 arch 的 apk 对所有 compatible 发行线通用。
+          platforms = [p for p in spec["platform"] if p.get("enabled", True) is not False]
+          rows = []
+          for p in platforms:
+              row = {k: v for k, v in p.items() if not k.startswith("_")}
+              row["source"] = sdk["source"]
+              row["sdk_base"] = base
+              rows.append(row)
+          if not rows:
+              raise SystemExit("matrix 为空：检查 .github/matrix.json 的 enabled 标记")
+          print(json.dumps({"include": rows}, ensure_ascii=False))
+          PY
+          {
+            echo "matrix<<JSON"
+            cat /tmp/matrix.json
+            echo
+            echo "JSON"
+          } >> "$GITHUB_OUTPUT"
+          python3 -c 'import json; d=json.load(open("/tmp/matrix.json")); print(len(d["include"]), "package targets (one SDK per arch)")'
+
+      - name: Show plan
+        shell: bash
+        env:
+          PLAN_TAG: ${{ steps.version.outputs.tag }}
+          PLAN_RELEASE: ${{ steps.version.outputs.package_release }}
+          PLAN_MATRIX: ${{ steps.plan.outputs.matrix }}
+        run: |
+          echo "tag=${PLAN_TAG} release=r${PLAN_RELEASE}"
+          printf '%s\n' "$PLAN_MATRIX" | python3 -m json.tool
+
+  binary:
+    name: Build ${{ matrix.binary }} static binary
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - binary: amd64
+            rust: x86_64-unknown-linux-musl
+          - binary: arm64
+            rust: aarch64-unknown-linux-musl
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      # --- Rust: official toolchain (rustup), never OpenWrt's rust package ---
+      - name: Install Rust toolchain (rustup)
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --proto '=https' --tlsv1.2 --retry 5 --retry-all-errors -sSf https://sh.rustup.rs \
+            | sh -s -- -y --profile minimal --default-toolchain "${{ needs.prepare.outputs.rust_toolchain }}"
+          . "$HOME/.cargo/env"
+          rustup target add "${{ matrix.rust }}" --toolchain "${{ needs.prepare.outputs.rust_toolchain }}"
+          rustc --version
+          cargo --version
+
+      - name: Install zig and cargo-zigbuild
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m pip install --user --retries 5 \
+            "ziglang==${ZIGLANG_VERSION}" "cargo-zigbuild==${CARGO_ZIGBUILD_VERSION}"
+          # ziglang 的 wheel 不安装 console script，二进制在包目录里。
+          ZIG=$(python3 -c 'import ziglang, os; print(os.path.join(os.path.dirname(ziglang.__file__), "zig"))')
+          test -x "$ZIG"
+          mkdir -p "$HOME/.local/bin"
+          ln -sf "$ZIG" "$HOME/.local/bin/zig"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/zig" version
+          "$HOME/.local/bin/cargo-zigbuild" --version
+
+      - name: Restore cargo cache
+        uses: actions/cache@v5
+        with:
+          path: /tmp/atomdns-cargo
+          key: cargo-${{ matrix.rust }}-${{ needs.prepare.outputs.upstream_commit }}
+
+      - name: Build AtomDNS for ${{ matrix.rust }}
+        shell: bash
+        env:
+          ATOMDNS_BUILD_VERSION: ${{ needs.prepare.outputs.tag }}
+          UPSTREAM_TAG: ${{ needs.prepare.outputs.upstream_tag }}
+          UPSTREAM_COMMIT: ${{ needs.prepare.outputs.upstream_commit }}
+          CARGO_HOME: /tmp/atomdns-cargo
+          SOURCE_DATE_EPOCH: ${{ needs.prepare.outputs.epoch }}
+        run: |
+          set -euo pipefail
+          . "$HOME/.cargo/env"
+          git clone --depth 1 --branch "${UPSTREAM_TAG}" \
+            "https://github.com/${UPSTREAM_REPO}.git" /tmp/atomdns-src
+          cd /tmp/atomdns-src
+          ACTUAL=$(git rev-parse HEAD)
+          if [ "$ACTUAL" != "${UPSTREAM_COMMIT}" ]; then
+            echo "::error::upstream ${UPSTREAM_TAG} moved: $ACTUAL != ${UPSTREAM_COMMIT}"
+            exit 1
+          fi
+          cargo zigbuild --locked --manifest-path rust/Cargo.toml \
+            -p atomdns-native-host --release --target "${{ matrix.rust }}"
+          BIN="rust/target/${{ matrix.rust }}/release/atomdns"
+          test -f "$BIN"
+          file "$BIN"
+          if file "$BIN" | grep -q 'dynamically linked'; then
+            echo "::error::the built binary is not statically linked"
+            exit 1
+          fi
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          cp "$BIN" "$GITHUB_WORKSPACE/out/atomdns"
+          tar -C "$GITHUB_WORKSPACE/out" --owner=0 --group=0 --numeric-owner \
+            --mtime="@${SOURCE_DATE_EPOCH:-0}" \
+            -czf "$GITHUB_WORKSPACE/out/atomdns-linux-${{ matrix.binary }}.tar.gz" atomdns
+          sha256sum "$GITHUB_WORKSPACE/out/atomdns-linux-${{ matrix.binary }}.tar.gz"
+
+      - name: Upload binary artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: atomdns-bin-${{ matrix.binary }}
+          path: out/atomdns-linux-${{ matrix.binary }}.tar.gz
+          if-no-files-found: error
+
+  package:
+    name: Package ${{ matrix.arch }}
+    needs: [prepare, binary]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.prepare.outputs.matrix) }}
+    env:
+      ARCH: ${{ matrix.arch }}
+      SDK_BASE: ${{ matrix.sdk_base }}
+      SDK_SOURCE: ${{ matrix.source }}
+      BOARD: ${{ matrix.board }}
+      SUBTARGET: ${{ matrix.subtarget }}
+      BINARY: ${{ matrix.binary }}
+      SOURCE_DATE_EPOCH: ${{ needs.prepare.outputs.epoch }}
+      UPSTREAM_TAG: ${{ needs.prepare.outputs.upstream_tag }}
+      CONFIG_SHA256: ${{ needs.prepare.outputs.config_sha256 }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Fetch the prebuilt binary
+        uses: actions/download-artifact@v8
+        with:
+          pattern: atomdns-bin-*
+          path: out
+          merge-multiple: true
+
+      - name: Assemble package source bundle
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.number }}
+        run: |
+          set -euo pipefail
+          ls -l out
+          curl -fsSL --connect-timeout 20 --max-time 300 --retry 5 --retry-all-errors -o /tmp/config_rust.zip \
+            "https://github.com/${UPSTREAM_REPO}/releases/download/${UPSTREAM_TAG}/config_rust.zip"
+          echo "${CONFIG_SHA256}  /tmp/config_rust.zip" | sha256sum -c -
+          ./build-bundle.sh "out/atomdns-linux-${BINARY}.tar.gz" /tmp/config_rust.zip dist
+          HASH=$(sha256sum "dist/atomdns-openwrt-${VERSION}-${ARCH}.tar.gz" | cut -d' ' -f1)
+          echo "BUNDLE_HASH=$HASH" >> "$GITHUB_ENV"
+          # 源包随 Release 发布：本地/他人可直接下载对应架构的 tar.gz 离线打包，
+          # 也可 sha256sum 后作为 PKG_HASH 传入，避免默认 0 值导致的校验失败。
+          echo "$HASH  atomdns-openwrt-${VERSION}-${ARCH}.tar.gz" \
+            > "dist/atomdns-openwrt-${VERSION}-${ARCH}.tar.gz.sha256"
+          {
+            echo "### ${ARCH} 源包 / 通用 apk（SDK: ${SDK_SOURCE}）"
+            echo
+            echo "- sha256: \`$HASH\`"
+            echo "- 体积：$(du -h "dist/atomdns-openwrt-${VERSION}-${ARCH}.tar.gz" | cut -f1)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # --- OpenWrt / ImmortalWrt SDK: packaging only (no Rust inside OpenWrt) ---
+      - name: Download and verify the OpenWrt SDK (shared by all distros)
+        shell: bash
+        run: |
+          set -euo pipefail
+          DIR="${SDK_BASE}/${BOARD}/${SUBTARGET}"
+          PAGE=$(curl -fsSL --retry 5 --retry-all-errors "$DIR/")
+          FILE=$(printf '%s\n' "$PAGE" \
+            | grep -oE '[a-z0-9._-]*sdk-[^"<>]+\.tar\.zst' | sort -u | head -n1)
+          [ -n "$FILE" ] || { echo "::error::no SDK in $DIR"; exit 1; }
+          # 执行第三方 tarball 里的构建脚本前先校验哈希。
+          # 注意 sha256sums 的行格式是 “<hash> *<file>”（二进制模式前缀是星号，不是空格），
+          # 且不能直接喂 sha256sum -c：它会按 CWD 去找文件，必须在下载之后比对本地文件。
+          curl -fsSL --connect-timeout 20 --max-time 60 --retry 5 --retry-all-errors -o /tmp/sha256sums "$DIR/sha256sums"
+          curl -fsSL --connect-timeout 20 --max-time 600 --retry 5 --retry-all-errors -o /tmp/sdk.tar.zst "$DIR/$FILE"
+          EXPECT=$(awk -v f="$FILE" '{ p = $2; sub(/^\*/, "", p); if (p == f) { print $1; exit } }' /tmp/sha256sums)
+          [ -n "$EXPECT" ] || { echo "::error::sha256sums 里找不到 $FILE"; exit 1; }
+          ACTUAL=$(sha256sum /tmp/sdk.tar.zst | cut -d' ' -f1)
+          [ "$EXPECT" = "$ACTUAL" ] || {
+            echo "::error::SDK checksum mismatch for $FILE"
+            echo "  expected: $EXPECT"
+            echo "  actual:   $ACTUAL"
+            exit 1
+          }
+          echo "SDK: $DIR/$FILE (sha256 verified)"
+          mkdir -p /tmp/sdk
+          tar --zstd -xf /tmp/sdk.tar.zst -C /tmp/sdk --strip-components=1
+          test -x /tmp/sdk/scripts/feeds
+          grep -E '^CONFIG_TARGET_(ARCH|BOARD|SUBTARGET)' /tmp/sdk/.config | head -5 || true
+
+      - name: Build apk with the SDK
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.number }}
+          RELEASE_NO: ${{ needs.prepare.outputs.package-release }}
+        run: |
+          set -euo pipefail
+          cd /tmp/sdk
+          cp "$GITHUB_WORKSPACE/dist/atomdns-openwrt-${VERSION}-${ARCH}.tar.gz" dl/
+          mkdir -p package/atomdns
+          cp "$GITHUB_WORKSPACE/Makefile" package/atomdns/Makefile
+          make defconfig >/dev/null
+          # 架构后缀、版本号与源包哈希全部从命令行传入；Makefile 里的缺省值只服务本地。
+          make PKG_VERSION="${VERSION}" PKG_RELEASE="${RELEASE_NO}" \
+            ATOMDNS_ARCH="${ARCH}" PKG_HASH="${BUNDLE_HASH}" \
+            package/atomdns/compile V=s -j"$(nproc)" | tee /tmp/build.log
+          APK=$(find bin/packages -path "*/${ARCH}/*" -name 'atomdns-*.apk' | head -n1)
+          [ -n "$APK" ] || { echo "::error::no apk produced for ${ARCH}"; exit 1; }
+          echo "APK: $APK"
+          # 元数据里的 arch / 版本号必须与本次目标一致
+          staging_dir/host/bin/apk adbdump "$APK" > /tmp/adbdump.txt
+          grep -E '^\s+(name|version|arch|license|maintainer):' /tmp/adbdump.txt | head -8 || true
+          grep -q "arch: ${ARCH}" /tmp/adbdump.txt \
+            || { echo "::error::apk arch mismatch, expected ${ARCH}"; exit 1; }
+          grep -Eq "version: ${VERSION}-r[0-9]+" /tmp/adbdump.txt \
+            || { echo "::error::apk version mismatch, expected ${VERSION}-rN"; exit 1; }
+          # 许可证随包：PKG_LICENSE_FILES 缺失会让构建直接失败，这里再确认元数据落对了
+          # adbdump 的字段带两格缩进，别按 ^license: 匹配（首次 CI 就是这么误报的）
+          grep -Eq '^[[:space:]]*license:[[:space:]]*GPL' /tmp/adbdump.txt || {
+            echo "::error::apk 元数据里没有 GPL license 字段，实际 adbdump："
+            cat /tmp/adbdump.txt
+            exit 1
+          }
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          NAME=$(basename "$APK" .apk)
+          # 通用 apk：文件名只带 arch，不带发行线后缀（同一份包可装到
+          # OpenWrt 25.12 / SNAPSHOT / ImmortalWrt 25.12）。
+          cp "$APK" "$GITHUB_WORKSPACE/dist/${NAME}-${ARCH}.apk"
+
+      - name: Upload apk artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: atomdns-apk-${{ matrix.arch }}
+          path: |
+            dist/*.apk
+            dist/*.tar.gz
+            dist/*.tar.gz.sha256
+          if-no-files-found: error
+
+  release:
+    name: Publish release
+    needs: [prepare, package]
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Collect apks
+        uses: actions/download-artifact@v8
+        with:
+          pattern: atomdns-apk-*
+          path: dist
+          merge-multiple: true
+
+      - name: Prepare release notes
+        id: notes
+        shell: bash
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          UPSTREAM_TAG: ${{ needs.prepare.outputs.upstream_tag }}
+          UPSTREAM_COMMIT: ${{ needs.prepare.outputs.upstream_commit }}
+        run: |
+          set -euo pipefail
+          NOTES="docs/release-${TAG}.md"
+          [ -f "$NOTES" ] || NOTES="docs/release-notes.md"
+          OUT=/tmp/atomdns-release-notes.md
+          cp "$NOTES" "$OUT"
+          {
+            echo
+            echo "## 上游同步（自动解析）"
+            echo
+            echo "- 上游版本：$UPSTREAM_TAG"
+            echo "- 上游提交：\`${UPSTREAM_COMMIT}\`"
+            echo "- 构建时由 CI 从 GitHub Releases API 取最新正式版，配置包按资产 digest 校验"
+          } >> "$OUT"
+          echo "path=$OUT" >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          NOTES_PATH: ${{ steps.notes.outputs.path }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+
+          # 1) 重算总校验和（各架构 artifact 合并到同一个 dist/，在这里统一生成）
+          ( cd dist && sha256sum *.apk | sort -k2 > SHA256SUMS )
+
+          # 2) 源包收集：每个 arch 只有一份 tar.gz。只保留内容与自带
+          #    sha256 一致的副本（.sha256 是 “<hash>  <name>” 两个空格，
+          #    必须用 awk 取字段，cut -d' ' 的第二段会是空串）。
+          rm -rf /tmp/srcpick && mkdir -p /tmp/srcpick
+          for meta in dist/*.tar.gz.sha256; do
+            expected=$(awk '{ print $1; exit }' "$meta")
+            name=$(awk '{ print $2; exit }' "$meta")
+            if [ -n "$name" ] && [ -f "dist/$name" ] &&
+               [ "$(sha256sum "dist/$name" | cut -d' ' -f1)" = "$expected" ]; then
+              cp -n "dist/$name" /tmp/srcpick/ || true
+            fi
+          done
+          rm -f dist/*.tar.gz dist/*.tar.gz.sha256
+          if compgen -G '/tmp/srcpick/*.tar.gz'; then
+            cp /tmp/srcpick/*.tar.gz dist/
+            ( cd dist && sha256sum *.tar.gz | sort -k2 > SOURCE_SHA256SUMS )
+          else
+            echo "::warning::没有通过校验的源包可发布"
+          fi
+
+          # 3) 断言数量，再发布
+          APKS=( "$PWD"/dist/*.apk )
+          TARBALLS=( "$PWD"/dist/*.tar.gz )
+          echo "apk: ${#APKS[@]} 个，源包: ${#TARBALLS[@]} 个"
+          [ "${#APKS[@]}" -ge 1 ] || { echo "::error::dist/ 里没有 apk"; exit 1; }
+          ASSETS=( "${APKS[@]}" "$PWD/dist/SHA256SUMS" )
+          if [ "${#TARBALLS[@]}" -ge 1 ]; then
+            ASSETS+=( "${TARBALLS[@]}" "$PWD/dist/SOURCE_SHA256SUMS" )
+          fi
+
+          # 绝对路径 + 已经在仓库根目录，glob 不再依赖 cwd（这里曾经因为
+          # 在 cd dist 之后构造数组而把字面量 'dist/*.apk' 传给 gh，导致发布失败）
+          NOTES="$NOTES_PATH"
+          if [ ! -f "$NOTES" ]; then
+            echo "::warning::发布说明生成失败，将使用自动生成的说明"
+          fi
+          cd "$GITHUB_WORKSPACE"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${ASSETS[@]}" --clobber
+            [ -f "$NOTES" ] && gh release edit "$TAG" --notes-file "$NOTES"
+          elif [ -f "$NOTES" ]; then
+            gh release create "$TAG" "${ASSETS[@]}" \
+              --title "AtomDNS for OpenWrt ${TAG}" \
+              --notes-file "$NOTES" \
+              --target "${GITHUB_SHA}"
+          else
+            gh release create "$TAG" "${ASSETS[@]}" \
+              --title "AtomDNS for OpenWrt ${TAG}" \
+              --generate-notes \
+              --target "${GITHUB_SHA}"
+          fi
+          gh release view "$TAG" --json url,assets \
+            --jq '{url: .url, assets: [.assets[].name]}' | tee /tmp/release.json
+          {
+            echo "### 发布结果"
+            echo
+            echo '```'
+            cat /tmp/release.json
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

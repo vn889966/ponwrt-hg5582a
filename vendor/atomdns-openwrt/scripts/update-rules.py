@@ -1,0 +1,208 @@
+#!/usr/bin/env python3
+"""Refresh the bundled sing-box rule sets (srs/*.srs) from their descriptor URLs.
+
+Every srs/*.json ships one or more descriptors like:
+
+    {"name": "geosite_cn", "type": "geositecn", "files": "srs/geosite-cn.srs",
+     "url": "https://.../cn.srs", "enabled": true, ...}
+
+This script downloads each enabled URL, validates the SRS payload, atomically
+replaces the file when the content changed, and updates last_updated. Downloads
+are fail-soft: a failed rule keeps the bundled file and only logs a warning, so
+a flaky upstream never blocks a release (set RULES_STRICT=1 to fail instead).
+
+A build record is written to webinfo/rules-updated.json.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import pathlib
+import sys
+import time
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone
+
+USER_AGENT = "atomdns-openwrt-builder/1.0"
+MIN_SRS_BYTES = 1024
+# 单个规则集合的体积上限：描述文件里的 url 是第三方可控内容，
+# 不设上限时一次异常响应就能把构建机内存打满。
+MAX_SRS_BYTES = int(os.environ.get("RULES_MAX_BYTES", 32 * 1024 * 1024))
+# 可选的下载域名白名单（逗号分隔，空=不启用）。默认不启用以免上游换 CDN 直接打断发布，
+# 但发版前建议至少人工核对一次打印出来的 host 清单。
+ALLOW_HOSTS = [h for h in os.environ.get("RULES_ALLOW_HOSTS", "").split(",") if h.strip()]
+
+
+def build_timestamp() -> str:
+    """复现构建：尊重 SOURCE_DATE_EPOCH，否则用当前时间。
+
+    update-rules.py 会把时间戳写进随包 JSON，所以它直接决定同一份输入
+    能否打出字节相同的源包（PKG_HASH 是否稳定）。
+    """
+    epoch = os.environ.get("SOURCE_DATE_EPOCH")
+    if epoch:
+        try:
+            return datetime.fromtimestamp(int(epoch), timezone.utc).isoformat(
+                timespec="seconds"
+            )
+        except ValueError:
+            pass
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def fetch(url: str) -> bytes:
+    parsed = urllib.parse.urlsplit(str(url))
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError(f"不支持的协议 {parsed.scheme!r}（只允许 http/https）")
+    host = parsed.hostname or ""
+    if ALLOW_HOSTS and host not in ALLOW_HOSTS:
+        raise ValueError(f"host {host!r} 不在 RULES_ALLOW_HOSTS 白名单里")
+
+    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    with urllib.request.urlopen(request, timeout=60) as response:
+        # 重定向可能把请求带到白名单之外的域名，最终地址也要检查一遍。
+        final = urllib.parse.urlsplit(response.geturl())
+        final_host = final.hostname or ""
+        if final.scheme not in ("http", "https"):
+            raise ValueError(f"重定向到不支持的协议 {final.scheme!r}")
+        if ALLOW_HOSTS and final_host not in ALLOW_HOSTS:
+            raise ValueError(f"重定向后的 host {final_host!r} 不在 RULES_ALLOW_HOSTS 白名单里")
+        data = response.read(MAX_SRS_BYTES + 1)
+    if len(data) > MAX_SRS_BYTES:
+        raise ValueError(f"响应超过体积上限 {MAX_SRS_BYTES} 字节")
+    return data
+
+
+def main() -> int:
+    if len(sys.argv) != 2:
+        print("usage: update-rules.py <config-dir>", file=sys.stderr)
+        return 2
+    config = pathlib.Path(sys.argv[1]).resolve()
+    srs_dir = config / "srs"
+    if not srs_dir.is_dir():
+        print(f"no srs directory in {config}", file=sys.stderr)
+        return 2
+
+    records: list[dict] = []
+    warnings = 0
+
+    for descriptor in sorted(srs_dir.glob("*.json")):
+        if descriptor.name == "rules-updated.json":
+            continue
+        try:
+            entries = json.loads(descriptor.read_text(encoding="utf-8"))
+        except Exception as exc:  # noqa: BLE001 - report and keep going
+            print(f"WARN {descriptor.name}: {exc}", file=sys.stderr)
+            warnings += 1
+            continue
+        if not isinstance(entries, list):
+            continue
+
+        dirty = False
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            url = entry.get("url")
+            rel = entry.get("files")
+            if not entry.get("enabled", True) or not url or not rel:
+                continue
+
+            target = (config / rel).resolve()
+            try:
+                target.relative_to(config)
+            except ValueError:
+                print(f"WARN {descriptor.name}: unsafe path {rel}", file=sys.stderr)
+                warnings += 1
+                continue
+
+            name = entry.get("name") or target.name
+            try:
+                data = fetch(str(url))
+            except Exception as exc:  # noqa: BLE001 - fail soft
+                print(f"WARN {name}: download failed: {exc}", file=sys.stderr)
+                warnings += 1
+                continue
+
+            if len(data) < MIN_SRS_BYTES or data[:3] != b"SRS":
+                print(
+                    f"WARN {name}: invalid SRS payload ({len(data)} bytes)",
+                    file=sys.stderr,
+                )
+                warnings += 1
+                continue
+
+            old = target.read_bytes() if target.exists() else b""
+            changed = sha256(old) != sha256(data)
+            if changed:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                temporary = target.with_name(target.name + ".tmp")
+                temporary.write_bytes(data)
+                os.replace(temporary, target)
+                entry["last_updated"] = build_timestamp()
+                dirty = True
+
+            records.append(
+                {
+                    "name": name,
+                    "url": str(url),
+                    "file": rel,
+                    "bytes": len(data),
+                    "sha256": sha256(data),
+                    "changed": changed,
+                    "host": urllib.parse.urlsplit(str(url)).hostname or "",
+                }
+            )
+            print(
+                f"rules: {'updated  ' if changed else 'unchanged'} {name} "
+                f"{len(data)} bytes sha256={sha256(data)[:12]}"
+            )
+
+        if dirty:
+            descriptor.write_text(
+                json.dumps(entries, indent=2, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+
+    record = {
+        "updated_at": build_timestamp(),
+        "sources": records,
+        "warnings": warnings,
+    }
+    webinfo = config / "webinfo"
+    webinfo.mkdir(parents=True, exist_ok=True)
+    (webinfo / "rules-updated.json").write_text(
+        json.dumps(record, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+
+    hosts = sorted({r["host"] for r in records if r["host"]})
+    print(f"rules: {len(records)} checked, {warnings} warning(s)")
+    print(f"rules: 下载来源 {', '.join(hosts) if hosts else '（无）'}")
+    if not ALLOW_HOSTS:
+        print("rules: 未启用域名白名单（可设 RULES_ALLOW_HOSTS=host1,host2）")
+
+    # GitHub Actions 里把结果写进步骤摘要，避免“规则其实没更新但发布照样成功”
+    summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary and records:
+        with open(summary, "a", encoding="utf-8") as fh:
+            fh.write("### 分流规则更新\n\n")
+            fh.write(f"- 检查 {len(records)} 项，警告 {warnings} 项\n")
+            fh.write(f"- 来源：{', '.join(hosts)}\n\n")
+            fh.write("| 规则 | 大小 | sha256 | 是否变化 |\n| --- | --- | --- | --- |\n")
+            for r in records:
+                fh.write(
+                    f"| {r['name']} | {r['bytes']} B | `{r['sha256'][:12]}` |"
+                    f" {'是' if r['changed'] else '否'} |\n"
+                )
+    if warnings and os.environ.get("RULES_STRICT") == "1":
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

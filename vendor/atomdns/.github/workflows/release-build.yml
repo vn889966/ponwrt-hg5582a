@@ -1,0 +1,76 @@
+name: Build atomdns release artifacts
+
+# Manual only, and build-only: it never tags or publishes. Run it from the Actions tab or
+# `gh workflow run release-build.yml --ref main -f tag=vX.Y.Z`, download the `release-<tag>`
+# artifact, check it, then create the GitHub Release by hand (docs/rust/release.md). The artifact holds
+# every Release asset, including config_rust_up.zip and config_rust.zip (built from config/).
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag (vX.Y.Z); must equal the native-host crate version
+        required: true
+
+jobs:
+  build:
+    # Pinned, not ubuntu-latest: the glibc amd64 programs need at least the runner's glibc (2.35 here),
+    # so Debian 12 (2.36) and newer hosts, including production (Debian 13, glibc 2.41), keep running them.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v6
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@1.96.0
+        with:
+          targets: x86_64-unknown-linux-musl,aarch64-unknown-linux-musl,armv7-unknown-linux-musleabihf,aarch64-unknown-linux-gnu,armv7-unknown-linux-gnueabihf
+      - name: Set up Node
+        uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: webui-log/package-lock.json
+      - name: Install the cross toolchain and qemu
+        # zig is the C cross compiler/linker for the static musl ARM builds (ring has C and asm);
+        # qemu-user-static runs the ARM programs for `atomdns version` and the smoke test below.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y jq qemu-user-static binutils-multiarch libc6-arm64-cross libc6-armhf-cross
+          pip install ziglang cargo-zigbuild
+      - name: Build
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          VARIANTS="amd64 amd64-v3 amd64-musl arm64 armv7 arm64-gnu armv7-gnu" scripts/build-rust-release.sh "${TAG}" release/rust
+      - name: Check the artifacts
+        working-directory: release/rust
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          ls -l
+          jq '.version, (.artifacts | keys), .config' atomdns-update-manifest.json
+          # the manifest's configuration package is the config_rust_up.zip asset of this release
+          if jq -e '.config' atomdns-update-manifest.json >/dev/null; then
+            [ "$(jq -r '.config.url' atomdns-update-manifest.json)" = "https://github.com/jasonxtt/atomdns/releases/download/${TAG}/config_rust_up.zip" ]
+            [ "$(sha256sum config_rust_up.zip | cut -d' ' -f1)" = "$(jq -r '.config.sha256' atomdns-update-manifest.json)" ]
+          fi
+          # the fresh-install package carries this release's WebUI
+          [ "$(unzip -p config_rust.zip ui/main/ui-manifest.json | jq -r '.ui_version')" = "${TAG}" ]
+          [ "$(unzip -p config_rust.zip ui/lg/ui-manifest.json | jq -r '.ui_version')" = "${TAG}" ]
+          for variant in amd64 amd64-v3 amd64-musl arm64 armv7 arm64-gnu armv7-gnu; do
+            mkdir "verify-${variant}"
+            tar -xzf "atomdns-linux-${variant}.tar.gz" -C "verify-${variant}"
+            file "verify-${variant}/atomdns"
+            case "${variant}" in amd64|amd64-v3|arm64-gnu|armv7-gnu)
+              # the glibc programs must not need a newer glibc than the Debian 12 baseline (2.36)
+              need="$(objdump -T "verify-${variant}/atomdns" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -n 1)"
+              echo "${variant} needs ${need}"
+              [ "$(printf '%s\nGLIBC_2.36\n' "${need}" | sort -V | tail -n 1)" = "GLIBC_2.36" ] ;;
+            esac
+            case "${variant}" in arm64-gnu) export QEMU_LD_PREFIX=/usr/aarch64-linux-gnu ;; armv7-gnu) export QEMU_LD_PREFIX=/usr/arm-linux-gnueabihf ;; *) unset QEMU_LD_PREFIX ;; esac
+            "./verify-${variant}/atomdns" version
+            rm -r "verify-${variant}"
+          done
+      - uses: actions/upload-artifact@v6
+        with:
+          name: release-${{ inputs.tag }}
+          path: release/rust/*
+          if-no-files-found: error

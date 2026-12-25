@@ -1,0 +1,45 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Prebuilt fakehttp/fakesip (arm64 static) + init script + NFQUEUE kmods.
+
+include $(TOPDIR)/rules.mk
+
+PKG_NAME:=fakeqos
+PKG_VERSION:=1.0
+PKG_RELEASE:=1
+PKG_LICENSE:=MIT
+PKGARCH:=all
+
+include $(INCLUDE_DIR)/package.mk
+
+define Package/fakeqos
+  SECTION:=net
+  CATEGORY:=Network
+  TITLE:=FakeHTTP / FakeSIP QoS bypass
+  DEPENDS:=+kmod-nfnetlink-queue +kmod-nft-queue
+endef
+
+define Package/fakeqos/description
+ FakeHTTP and FakeSIP (arm64 static) for bypassing telecom uplink QoS shaping.
+endef
+
+define Build/Prepare
+	mkdir -p $(PKG_BUILD_DIR)
+endef
+
+define Build/Configure
+endef
+
+define Build/Compile
+endef
+
+define Package/fakeqos/install
+	$(INSTALL_DIR) $(1)/usr/bin
+	$(INSTALL_BIN) ./files/fakehttp $(1)/usr/bin/fakehttp
+	$(INSTALL_BIN) ./files/fakesip $(1)/usr/bin/fakesip
+	$(INSTALL_DIR) $(1)/etc/init.d
+	$(INSTALL_BIN) ./files/fakeqos.init $(1)/etc/init.d/fakeqos
+	$(INSTALL_DIR) $(1)/etc/uci-defaults
+	$(INSTALL_BIN) ./files/95-fakeqos $(1)/etc/uci-defaults/95-fakeqos
+endef
+
+$(eval $(call BuildPackage,fakeqos))

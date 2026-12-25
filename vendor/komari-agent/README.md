@@ -1,0 +1,117 @@
+# komari-zig-agent
+
+基于 Zig 编写的轻量级 [Komari](https://github.com/komari-monitor/komari) 监控 Agent。支持系统指标采集、网络 Ping 探测、Web SSH 与远程命令执行。**Web SSH 与远程命令执行默认开启**，兼容现有安装（不包含远程文件管理功能）。
+
+[![Build](https://img.shields.io/github/actions/workflow/status/luodaoyi/komari-zig-agent/build.yml?branch=main&label=build&logo=githubactions&logoColor=white)](https://github.com/luodaoyi/komari-zig-agent/actions/workflows/build.yml?query=branch%3Amain)
+[![Latest Release](https://img.shields.io/github/v/release/luodaoyi/komari-zig-agent?display_name=tag&sort=semver)](https://github.com/luodaoyi/komari-zig-agent/releases/latest)
+[![Total Downloads](https://img.shields.io/github/downloads/luodaoyi/komari-zig-agent/total?label=downloads)](https://github.com/luodaoyi/komari-zig-agent/releases)
+![Zig](https://img.shields.io/badge/Zig-0.16.0-f7a41d?logo=zig&logoColor=white)
+![License](https://img.shields.io/github/license/luodaoyi/komari-zig-agent)
+
+## 核心特性
+
+- **轻量低占用**：无 GC 运行时与冗余依赖，`linux-amd64` `ReleaseSmall` 单静态二进制体积轻量，适合小内存 VPS、OpenWrt 及低功耗 ARM/MIPS 设备。
+- **远程访问配置**：Web SSH 与远程命令执行默认开启。可通过 `--disable-web-ssh`、`AGENT_DISABLE_WEB_SSH=true` 或 JSON `"disable_web_ssh": true` 关闭。配置优先级为 `JSON 配置 > 环境变量 > CLI 参数 > 默认值`。显式布尔值无效或为空时按关闭处理，同一层的环境变量或 JSON 键冲突时也按关闭处理。安装、替换与自更新均强制校验 `SHA256SUMS`。
+- **协议与配置兼容**：兼容 Komari v1 / v2 上报协议，支持 Linux Web SSH 断线恢复（需 Komari Server `>= 1.6.2`）、自动发现、HTTP/HTTPS 代理、自定义 DNS/IP、Cloudflare Access、GPU 指标采集与月流量统计。
+- **跨平台全架构**：自动发布 20 个构建产物，覆盖 Linux（11 种架构）、FreeBSD（4 种架构）、macOS 与 Windows。
+
+## 快速开始
+
+### 首次安装
+
+**Linux（systemd / OpenWrt 等系统服务）：**
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/luodaoyi/komari-zig-agent/main/install.sh | sudo sh -s -- -e 'https://komari.example.com' -t 'YOUR_AGENT_TOKEN'
+```
+
+**Windows（管理员 PowerShell）：**
+
+```powershell
+Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/luodaoyi/komari-zig-agent/main/install.ps1' -OutFile '.\install.ps1'
+.\install.ps1 -e 'https://komari.example.com' -t 'YOUR_AGENT_TOKEN'
+```
+
+> 如需锁定指定版本，可追加 `--install-version vX.Y.Z`。
+
+### 一键替换原 Go Agent
+
+已安装官方 `komari-agent` 时，可直接替换为 Zig 版并保留原有面板地址、Token 与上报配置（脚本校验 SHA256 与二进制预检后再替换，不保留旧二进制备份）：
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/luodaoyi/komari-zig-agent/main/replace.sh | sudo sh
+```
+
+国内网络可使用 jsDelivr CDN：
+
+```sh
+curl -fsSL https://cdn.jsdelivr.net/gh/luodaoyi/komari-zig-agent@main/replace.sh | sudo sh
+```
+
+### 更新已有 Zig Agent
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/luodaoyi/komari-zig-agent/main/update-binary.sh | sudo sh
+```
+
+> 自定义服务名或二进制路径可传 `--service` / `--binary`；锁定版本可传 `--version vX.Y.Z`。
+
+## 常用参数与子命令
+
+| 参数 / 子命令 | 说明 |
+| --- | --- |
+| `-e`, `--endpoint` | Komari 面板地址 |
+| `-t`, `--token` | 节点 Token |
+| `--auto-discovery` | 自动发现注册密钥 |
+| `-i`, `--interval` | 实时状态上报间隔（秒，默认 `3`） |
+| `--info-report-interval` | 基础硬件信息上报间隔（分钟，默认 `5`） |
+| `--protocol-version` | 上报协议版本（`1` 或 `2`，默认 `2`） |
+| `--gpu` | 开启 GPU 信息与温度采集 |
+| `--month-rotate` | 月流量统计重置日（`1`–`31`，`0` 为关闭） |
+| `--include-nics` / `--exclude-nics` | 指定或排除统计的网卡列表（逗号分隔） |
+| `--include-mountpoint` | 指定监控的磁盘挂载点（逗号分隔） |
+| `--custom-dns` | 自定义 DNS 服务器地址 |
+| `--ignore-unsafe-cert` | 忽略自签名或异常 TLS 证书 |
+| `--enable-web-ssh` | 兼容别名，显式开启 Web SSH 与远程命令执行 |
+| `--disable-web-ssh` | 关闭默认开启的 Web SSH 与远程命令执行 |
+| `--disable-auto-update` | 禁用 Agent 启动与后台自更新 |
+| `list-disk` / `check-mem` | 查看磁盘分区或内存统计模式诊断输出 |
+
+> **提示**：开启 `--gpu` 上报 NVIDIA 小数温度时，需搭配 Komari Server `>= 1.6.2`。
+
+## 自更新与网络代理
+
+Agent 默认定时检查 `luodaoyi/komari-zig-agent` 最新 Release 并校验签名摘要；直连 GitHub 失败时自动回退内置代理池。可通过环境变量自定义代理池（支持空格、逗号或分号分隔）：
+
+```sh
+KOMARI_GITHUB_PROXIES="https://gh.llkk.cc https://gh-proxy.com https://ghproxy.net"
+```
+
+## 从源码构建与测试
+
+需要 **Zig 0.16.0**：
+
+```sh
+# 本机优化构建
+zig build -Doptimize=ReleaseSmall -Dversion=dev
+
+# 交叉编译静态 Linux amd64 二进制
+zig build -Dtarget=x86_64-linux-musl -Doptimize=ReleaseSmall -Dversion=dev
+
+# 全平台构建
+./build_all.sh
+
+# 运行单元测试
+zig build test
+```
+
+> 排查问题需保留崩溃堆栈与调试符号时，可添加 `-Dcrash-trace=true`。
+
+## Star History
+
+[![Star History Chart](https://raw.githubusercontent.com/luodaoyi/komari-zig-agent/star-history/star-history.svg)](https://github.com/luodaoyi/komari-zig-agent/tree/star-history)
+
+## 相关项目
+
+- 服务端：[komari-monitor/komari](https://github.com/komari-monitor/komari)
+- 原版 Go Agent：[komari-monitor/komari-agent](https://github.com/komari-monitor/komari-agent)

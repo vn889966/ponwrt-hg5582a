@@ -1,0 +1,161 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-only
+#
+# Lucky 一键更新执行器
+# 随 luci-app-lucky 一起安装到 /usr/libexec/lucky-update，
+# 由 LuCI 页面通过 ubus file exec 调用：
+#   ubus call file exec '{"command":"/usr/libexec/lucky-update"}'
+# 也可 SSH 手动执行：  /usr/libexec/lucky-update
+#
+# 原理：复用本仓库 scripts/online-install.sh 的在线安装逻辑
+#   —— 自动识别 apk 架构 → 拉取最新 Release 的 zip → apk add --allow-untrusted 覆盖安装
+#      → 清 LuCI 缓存 → 重启 rpcd/uhttpd/lucky。
+# 输出为纯文本日志，前端据此实时展示。
+set -u
+
+REPO="${LUCKY_GH_REPO:-FloatingDream528/luci-app-lucky}"
+GH_PROXY="${LUCKY_GH_PROXY:-}"
+API_URL="https://api.github.com/repos/${REPO}/releases?per_page=1"
+RAW_BASE="https://raw.githubusercontent.com/${REPO}/main"
+
+if [ -n "$GH_PROXY" ]; then
+	case "$GH_PROXY" in
+		*/) ;;
+		*) GH_PROXY="${GH_PROXY}/" ;;
+	esac
+fi
+
+LOG="/tmp/lucky-update.log"
+LOCK="/tmp/lucky-update.lock"
+
+http_get() {
+	if command -v curl >/dev/null 2>&1; then
+		curl -fsSL --connect-timeout 15 --retry 2 "$1"
+	elif command -v uclient-fetch >/dev/null 2>&1; then
+		uclient-fetch -qO- "$1"
+	else
+		wget -qO- "$1"
+	fi
+}
+
+cur_version() {
+	[ -x /usr/bin/lucky ] || { echo "unknown"; return; }
+	/usr/bin/lucky -info 2>/dev/null | sed -n 's/.*"Version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1
+}
+
+latest_version() {
+	json="$(http_get "$API_URL" 2>/dev/null)" || return 1
+	printf '%s' "$json" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 \
+		| sed -e 's/^v//' -e 's/^lucky-//' -e 's/^Lucky-//' \
+		| sed -e 's/[_-]\{0,1\}\(alpha\|beta\|rc\)[0-9]*$//'
+}
+
+# 仅查询版本，不执行更新：  /usr/libexec/lucky-update --check
+# 当前版本优先从信息缓存读取，避免为此单独启动一次 lucky（约 2~3s）
+if [ "${1:-}" = "--check" ]; then
+	cur=""
+	if [ -f /tmp/lucky-info.cache ]; then
+		cur="$(sed -n 's/.*"Version":"\([^"]*\)".*/\1/p' /tmp/lucky-info.cache 2>/dev/null | head -n 1)"
+	fi
+	[ -n "$cur" ] || cur="$(cur_version)"
+	echo "current=$cur"
+	echo "latest=$(latest_version 2>/dev/null || echo '')"
+	exit 0
+fi
+
+# ---- 信息缓存：避免每次开页面都启动 lucky（单次启动约 2~3s） ----
+# 输出 JSON：{ "installed":bool, "arch":.., "info":{...}, "baseConf":{...} }
+# 缓存文件 /tmp/lucky-info.cache，带时间戳；--refresh 强制刷新；--purge 清除
+INFO_CACHE="/tmp/lucky-info.cache"
+CONFDIR_FILE="$(uci -q get lucky.@lucky[0].configdir 2>/dev/null || true)"
+[ -n "$CONFDIR_FILE" ] || CONFDIR_FILE="/etc/config/lucky.daji"
+
+gen_info_cache() {
+	_tmp="$INFO_CACHE.$$"
+	installed=false
+	arch="$(/usr/bin/luckyarch 2>/dev/null | head -n 1)"
+	if [ -x /usr/bin/lucky ]; then
+		info="$(/usr/bin/lucky -info 2>/dev/null | head -n 1)"
+		if [ -n "$info" ]; then
+			installed=true
+			base="$(/usr/bin/lucky -baseConfInfo -cd "$CONFDIR_FILE" 2>/dev/null | head -n 1)"
+		fi
+	fi
+	[ -n "$info" ] || info='null'
+	[ -n "$base" ] || base='null'
+	{
+		printf '{"ts":%s,"installed":%s,"arch":"%s","configdir":"%s","info":%s,"baseConf":%s}\n' \
+			"$(date +%s)" "$installed" "$arch" "$CONFDIR_FILE" "$info" "$base"
+	} > "$_tmp" 2>/dev/null && mv "$_tmp" "$INFO_CACHE"
+}
+
+case "${1:-}" in
+	--purge)
+		rm -f "$INFO_CACHE"
+		exit 0
+		;;
+	--refresh)
+		gen_info_cache
+		[ -f "$INFO_CACHE" ] && cat "$INFO_CACHE"
+		exit 0
+		;;
+	--info)
+		# 缓存存在且有效（5 分钟内视为新鲜；配置/更新变更时会主动 --purge）则直接返回
+		fresh=0
+		if [ -f "$INFO_CACHE" ]; then
+			now="$(date +%s)"
+			ts="$(sed -n 's/^{"ts":\([0-9]*\).*/\1/p' "$INFO_CACHE" 2>/dev/null)"
+			[ -n "$ts" ] && [ $((now - ts)) -lt 300 ] && fresh=1
+		fi
+		if [ "$fresh" -ne 1 ]; then
+			gen_info_cache
+		fi
+		[ -f "$INFO_CACHE" ] && cat "$INFO_CACHE"
+		exit 0
+		;;
+esac
+
+# 并发保护
+if [ -f "$LOCK" ]; then
+	pid="$(cat "$LOCK" 2>/dev/null || true)"
+	if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+		echo "错误: 已有一个 Lucky 更新进程在运行 (pid $pid)，请稍候。"
+		exit 1
+	fi
+	rm -f "$LOCK"
+fi
+echo $$ > "$LOCK"
+trap 'rm -f "$LOCK"' EXIT INT TERM
+
+before="$(cur_version)"
+echo "============================================================"
+echo "Lucky 一键更新"
+echo "当前版本 : ${before:-unknown}"
+echo "最新版本 : $(latest_version 2>/dev/null || echo '查询失败')"
+echo "开始更新，过程中 Lucky 会短暂重启，请勿关闭电源…"
+echo "============================================================"
+
+# 执行上游在线安装脚本；其内部已处理停服务、下载、覆盖安装、重启
+INSTALL_URL="${GH_PROXY}${RAW_BASE}/scripts/online-install.sh"
+if ! sh -c "$(http_get "$INSTALL_URL")"; then
+	echo "------------------------------------------------------------"
+	echo "更新脚本执行失败，请检查网络后重试。"
+	exit 1
+fi
+
+# 兜底：确保菜单/缓存已刷新（online-install.sh 内已做，这里再保险一次）
+rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache/ 2>/dev/null || true
+rm -f /tmp/lucky-info.cache 2>/dev/null || true
+/etc/init.d/rpcd reload >/dev/null 2>&1 || true
+/etc/init.d/uhttpd reload >/dev/null 2>&1 || true
+
+after="$(cur_version)"
+echo "------------------------------------------------------------"
+if [ -n "$after" ] && [ "$before" != "$after" ]; then
+	echo "更新完成：${before:-unknown} -> ${after}"
+elif [ -n "$after" ] && [ "$before" = "$after" ]; then
+	echo "更新脚本结束，当前已是最新版本：${after}"
+else
+	echo "更新脚本结束，但未能读取版本号，请刷新页面查看。"
+fi
+exit 0

@@ -1,0 +1,18 @@
+[package]
+name = "atomdns-cache-core"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "atomdns_cache_core"
+crate-type = ["rlib"]
+
+[dependencies]
+# Only the raw table (no default hasher): the store hashes keys with std's
+# per-instance RandomState (client query names are attacker-chosen).
+hashbrown = { version = "=0.17.1", default-features = false }
+
+[lints]
+workspace = true
